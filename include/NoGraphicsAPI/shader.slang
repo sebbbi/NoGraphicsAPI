@@ -8,7 +8,7 @@
 #define GPU_ROOT_DEFAULT(type, name) GPU_ROOT_IMPL(type, name, 16)
 #define GPU_ROOT_IMPL(type, name, alignment) \
     [[vk::binding(0)]] ConstantBuffer<type> name##_storage : register(b0); \
-    static type name = gpu_root_aligned_storage(name##_storage, alignment)
+    property ConstantBuffer<type> name { [ForceInline] get { return gpu_root_aligned_storage(name##_storage, alignment); } }
 #define GPU_ADDRESS(value) __getAddress(value)
 
 [ForceInline]

@@ -78,7 +78,8 @@ GPU_ROOT(ExampleRoot, root, 16);
 ```
 
 Declare a power of two supported by the actual address. The shared ABI guarantees at least 16 bytes.
-Metal applies `__builtin_assume` to the constant pointer. Vulkan's uniform-buffer binding is unchanged.
+Metal uses an inline property returning the constant-buffer binding and applies `__builtin_assume` to its pointer.
+It does not materialize a per-invocation value copy of the root. Vulkan's uniform-buffer binding is unchanged.
 Neither backend allocates or copies root storage; all stages consume the application's GPU address directly.
 
 On macOS, `tools/check_root_layouts.py` scans `GPU_ROOT` declarations and checks every field, nested field,

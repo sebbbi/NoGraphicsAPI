@@ -465,6 +465,13 @@ if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=0")
 endif()
 
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME test_metal_root_compiler COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/metal_root_test.py"
+        "${NOGRAPHICSAPI_SLANGC}" "${CMAKE_CURRENT_BINARY_DIR}/metal-root-test" "${NOGRAPHICSAPI_METAL_SDK}" "${NOGRAPHICSAPI_METAL_TARGET}")
+    set_tests_properties(test_metal_root_compiler PROPERTIES TIMEOUT 60)
+endif()
+
 if(NOT APPLE)
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
     add_test(NAME test_shader_compiler COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shader_compiler_test.py"
