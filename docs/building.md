@@ -8,7 +8,7 @@ CMake selects native Metal 4 on Apple platforms and Vulkan elsewhere. Apple devi
 | Target | Toolchain |
 | --- | --- |
 | Windows x86-64 | MSVC or clang-cl. |
-| Linux x86-64 | GCC or Clang and Vulkan headers. SDL 3.2+ for the windowed examples and presentation test. |
+| Linux x86-64 | GCC or Clang and Vulkan headers. Native Wayland or Xlib for the windowed examples and presentation test. |
 | macOS 26+ ARM64 | Xcode 26+ SDK and Metal compiler. |
 | iOS/iPadOS 26+ ARM64 | Xcode 26+ with the device SDK. |
 

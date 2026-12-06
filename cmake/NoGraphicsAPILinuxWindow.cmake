@@ -1,0 +1,42 @@
+find_package(X11 QUIET)
+find_program(WAYLAND_SCANNER wayland-scanner)
+find_path(WAYLAND_CLIENT_INCLUDE_DIR wayland-client.h)
+find_library(WAYLAND_CLIENT_LIBRARY wayland-client)
+find_path(WAYLAND_PROTOCOLS_DIR stable/xdg-shell/xdg-shell.xml PATH_SUFFIXES share/wayland-protocols)
+
+set(example_wayland OFF)
+if(WAYLAND_SCANNER AND WAYLAND_CLIENT_INCLUDE_DIR AND WAYLAND_CLIENT_LIBRARY
+   AND EXISTS "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml"
+   AND EXISTS "${WAYLAND_PROTOCOLS_DIR}/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml")
+    set(example_wayland ON)
+elseif(NOT X11_FOUND)
+    if(NOGRAPHICSAPI_BUILD_EXAMPLES)
+        message(FATAL_ERROR "Linux examples need Xlib or wayland-client, wayland-scanner and wayland-protocols")
+    endif()
+    return()
+endif()
+
+add_library(NoGraphicsAPI_linux_window STATIC examples/common/example_window_linux.cpp)
+target_compile_options(NoGraphicsAPI_linux_window PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
+target_include_directories(NoGraphicsAPI_linux_window PUBLIC examples/common)
+target_link_libraries(NoGraphicsAPI_linux_window PUBLIC NoGraphicsAPI::NoGraphicsAPI)
+if(X11_FOUND)
+    target_compile_definitions(NoGraphicsAPI_linux_window PUBLIC NOGRAPHICSAPI_X11)
+    target_link_libraries(NoGraphicsAPI_linux_window PUBLIC X11::X11)
+endif()
+if(example_wayland)
+    enable_language(C)
+    target_compile_definitions(NoGraphicsAPI_linux_window PRIVATE NOGRAPHICSAPI_WAYLAND)
+    target_include_directories(NoGraphicsAPI_linux_window PRIVATE "${WAYLAND_CLIENT_INCLUDE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(NoGraphicsAPI_linux_window PRIVATE "${WAYLAND_CLIENT_LIBRARY}")
+    foreach(protocol stable/xdg-shell/xdg-shell unstable/xdg-decoration/xdg-decoration-unstable-v1)
+        get_filename_component(name "${protocol}" NAME)
+        set(xml "${WAYLAND_PROTOCOLS_DIR}/${protocol}.xml")
+        set(output "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+        add_custom_command(OUTPUT "${output}.h" "${output}.c"
+            COMMAND "${WAYLAND_SCANNER}" client-header "${xml}" "${output}.h"
+            COMMAND "${WAYLAND_SCANNER}" private-code "${xml}" "${output}.c"
+            DEPENDS "${xml}" "${WAYLAND_SCANNER}" VERBATIM)
+        target_sources(NoGraphicsAPI_linux_window PRIVATE "${output}.h" "${output}.c")
+    endforeach()
+endif()

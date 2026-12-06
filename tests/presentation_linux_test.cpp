@@ -1,35 +1,54 @@
-#include <NoGraphicsAPIUtility/sdl3_linux.hpp>
-#include <SDL3/SDL.h>
+#include "example_support.hpp"
+#ifdef NOGRAPHICSAPI_X11
+#include <X11/Xlib.h>
+#endif
 #include <stdio.h>
 
 int main()
 {
-    if (!SDL_Init(SDL_INIT_VIDEO)) return 77;
-    const char* driver = SDL_GetCurrentVideoDriver();
-    if (SDL_strcmp(driver, "wayland") && SDL_strcmp(driver, "x11"))
+    void* window = open_example_window(nullptr, 256, 192);
+    if (!window) return 77;
+    gpu::LinuxWindow& native = *static_cast<gpu::LinuxWindow*>(window);
+    const gpu::DeviceInit init = gpu::create_device({.window = window, .swapchain_format = gpu::Format::bgra8_srgb});
+    if (!init.device)
     {
-        SDL_Quit();
-        return 77;
+        close_example_window(window);
+        return init.error == gpu::Error::unsupported ? 77 : 1;
     }
-    SDL_Window* window = SDL_CreateWindow("NoGraphicsAPI presentation test", 256, 192, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
-    gpu::LinuxWindow native{};
-    if (!window || !gpu::init_linux_window(native, window)) return 1;
-    const gpu::DeviceInit init = gpu::create_device({.window = &native, .swapchain_format = gpu::Format::bgra8_srgb});
-    if (!init.device) return init.error == gpu::Error::unsupported ? 77 : 1;
-    printf("%s on %s\n", driver, gpu::get_device_caps(init.device).device_name);
+    printf("%s on %s\n", native.wayland_surface ? "Wayland" : "X11", gpu::get_device_caps(init.device).device_name);
     gpu::CommandPool* pool = gpu::create_command_pool(init.device);
     gpu::TimelinePoint done{.semaphore = gpu::create_timeline_semaphore(init.device)};
     for (uint32 i = 0; i < 6; ++i)
     {
         if (i == 2)
         {
-            if (!SDL_SetWindowSize(window, 320, 240) || !SDL_SyncWindow(window)) return 1;
-            int width, height;
-            if (!SDL_GetWindowSizeInPixels(window, &width, &height) || uint32(width) == native.extent.x) return 1;
-            native.extent = {.x = uint32(width), .y = uint32(height)};
+            if (native.wayland_surface) native.extent = {.x = 320, .y = 240};
+#ifdef NOGRAPHICSAPI_X11
+            else
+            {
+                Display* display = static_cast<Display*>(native.display);
+                // Bypass the window manager so XSync covers the resize of this unmapped window.
+                XSetWindowAttributes attributes{.override_redirect = True};
+                XChangeWindowAttributes(display, native.x11_window, CWOverrideRedirect, &attributes);
+                XResizeWindow(display, native.x11_window, 320, 240);
+                XSync(display, False);
+            }
+#endif
+            if (!pump_example_window(window) || native.extent.x != 320 || native.extent.y != 240)
+            {
+                fprintf(stderr, "Expected a 320x240 drawable after resize, got %ux%u.\n", native.extent.x, native.extent.y);
+                return 1;
+            }
         }
-        if (i >= 4 && gpu::set_swapchain_vsync(init.device, i == 5) != gpu::Error::none) return 1;
-        if (i) gpu::wait_timeline(done);
+        if (i >= 4)
+        {
+            gpu::wait_idle(init.device);
+            const gpu::Error result = gpu::set_swapchain_vsync(init.device, i == 5);
+            if (i == 4 && native.x11_window && result == gpu::Error::unsupported)
+                printf("Immediate presentation unavailable on X11. Checking FIFO remains usable.\n");
+            else if (result != gpu::Error::none) return 1;
+        }
+        else if (i) gpu::wait_timeline(done);
         gpu::reset_command_pool(pool);
         gpu::CommandBuffer* commands = gpu::begin_commands(pool);
         // Acquire must observe a Wayland resize even without a preceding extent query.
@@ -47,7 +66,6 @@ int main()
     gpu::destroy_command_pool(pool);
     gpu::destroy_timeline_semaphore(done.semaphore);
     gpu::destroy_device(init.device);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    close_example_window(window);
     return 0;
 }

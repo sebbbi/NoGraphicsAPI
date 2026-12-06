@@ -326,8 +326,7 @@ an intentional whole-device drain.
 On Linux, pass a pointer to a `gpu::LinuxWindow` as `DeviceDesc::window`. Set `display` and either `wayland_surface`
 or `x11_window`, and keep the structure and native handles alive until device destruction.
 Update `extent` in drawable pixels on the event thread after a resize. Wayland takes the image size from this field.
-X11 uses the surface size reported by Vulkan. SDL3 users can initialize the structure with `gpu::init_linux_window`
-from `<NoGraphicsAPIUtility/sdl3_linux.hpp>`. With VSync disabled, Wayland uses mailbox and X11 uses immediate presentation.
+X11 uses the surface size reported by Vulkan. With VSync disabled, Wayland uses mailbox and X11 uses immediate presentation.
 
 For presentation, `acquire(commands)` returns a swapchain-owned `RenderView` and extent, or an empty frame
 while the drawable extent is zero. Later command buffers in the same submission may also access the image.

@@ -173,7 +173,8 @@ See [known driver issues](docs/known-driver-issues.md) for observed problems and
 ## Linux installation and quick start
 
 Use GCC or Clang on x86-64, CMake 3.24+, the Vulkan loader and Vulkan headers 1.4.357+.
-The windowed examples and presentation test use SDL 3.2+. Their shaders need Python 3.9+, Slang 2026.14.1+ and SPIRV-Tools 2026.3+.
+For windowed examples install Xlib development files, or Wayland client development files, `wayland-scanner` and `wayland-protocols`.
+The example and test shaders need Python 3.9+, Slang 2026.14.1+ and SPIRV-Tools 2026.3+.
 
 ```sh
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DNOGRAPHICSAPI_BUILD_EXAMPLES=ON -DNOGRAPHICSAPI_BUILD_TESTS=ON
@@ -182,8 +183,9 @@ ctest --test-dir build-linux -R '^test_presentation$' --output-on-failure
 build-linux/examples/triangle/example_triangle
 ```
 
-Set `SDL_VIDEO_DRIVER=wayland` or `SDL_VIDEO_DRIVER=x11` to select a backend in the examples.
-The library itself accepts [native window handles](docs/vulkan-support.md) and has no SDL dependency.
+CMake builds each available window backend. With both installed, examples and the presentation test try Wayland first.
+Unset `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` to select X11. The library accepts [native window handles](docs/vulkan-support.md)
+and builds without either window system's development files.
 
 ## macOS installation and quick start
 

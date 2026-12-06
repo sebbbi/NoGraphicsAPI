@@ -92,6 +92,10 @@ endif()
 add_subdirectory(utility)
 include(cmake/NoGraphicsAPIShaders.cmake)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOGRAPHICSAPI_BUILD_EXAMPLES OR NOGRAPHICSAPI_BUILD_TESTS))
+    include(cmake/NoGraphicsAPILinuxWindow.cmake)
+endif()
+
 if(NOGRAPHICSAPI_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
