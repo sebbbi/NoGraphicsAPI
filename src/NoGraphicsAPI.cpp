@@ -13,10 +13,19 @@
 #endif
 
 #include <vulkan/vulkan.h>
+#if defined(__linux__)
+// Vulkan uses only these Xlib handle types. Keep Xlib headers out of headless and Wayland builds.
+typedef struct _XDisplay Display;
+typedef unsigned long Window;
+typedef unsigned long VisualID;
+#include <vulkan/vulkan_xlib.h>
+#include <vulkan/vulkan_wayland.h>
+#endif
 
 #include <NoGraphicsAPI/bit.hpp>
 #include "BufferAddressMap.hpp"
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +46,7 @@ thread_local ErrorCallback error_callback = nullptr;
 
 constexpr uint32 max_device_extensions = 512;
 constexpr uint32 max_instance_extensions = 256;
-constexpr uint32 max_instance_layers = 64;
+[[maybe_unused]] constexpr uint32 max_instance_layers = 64;
 constexpr uint32 max_physical_devices = 32;
 constexpr uint32 max_queue_families = 64;
 constexpr uint32 queue_type_count = 3; // General, compute-only, copy-only.
@@ -45,7 +54,7 @@ constexpr uint32 max_color_attachments = 8;
 constexpr uint32 max_swapchain_images = 8;
 constexpr uint32 max_present_modes = 16;
 constexpr uint32 gpu_allocation_alignment = 16;
-constexpr uint32 max_surface_formats = 64;
+constexpr uint32 max_surface_formats = 256; // Wayland exposes many format and color space pairs.
 constexpr uint32 format_count = static_cast<uint32>(Format::undefined);
 constexpr VkShaderStageFlags descriptor_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TASK_BIT_EXT |
     VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
@@ -358,7 +367,7 @@ constexpr uint32 known_texture_usage_bits =
     static_cast<uint32>(TextureUsage::transfer_source) |
     static_cast<uint32>(TextureUsage::transfer_destination);
 
-bool has_valid_texture_usage_bits(TextureUsage usage) noexcept
+[[maybe_unused]] bool has_valid_texture_usage_bits(TextureUsage usage) noexcept
 {
     const uint32 bits = static_cast<uint32>(usage);
     return bits != 0 && (bits & ~known_texture_usage_bits) == 0;
@@ -716,6 +725,10 @@ struct Device
     detail::Queue* queues = nullptr;
     uint32 queue_count = 0;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
+#if defined(__linux__)
+    const LinuxWindow* window = nullptr;
+    uint32x2 requested_extent{};
+#endif
     uint32 queue_families[queue_type_count]{};
     uint32 queue_family_count = 0;
     uint32 timestamp_query_count = 0;
@@ -1774,7 +1787,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
             type = 1;
         }
         else if ((flags & VK_QUEUE_TRANSFER_BIT) &&
-                 !(flags & ~(VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT | VK_QUEUE_PROTECTED_BIT)))
+                 !(flags & ~VkQueueFlags(VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT | VK_QUEUE_PROTECTED_BIT)))
         {
             type = 2;
         }
@@ -1906,6 +1919,17 @@ DeviceInit fail_device_creation(Device* device, Error error, const char* message
 
 Error recreate_swapchain(Swapchain& swapchain) noexcept;
 
+VkPresentModeKHR present_mode(const Device& device, bool vsync) noexcept
+{
+    if (vsync) return VK_PRESENT_MODE_FIFO_KHR;
+#if defined(__linux__)
+    if (device.window->wayland_surface) return VK_PRESENT_MODE_MAILBOX_KHR;
+#else
+    (void)device;
+#endif
+    return VK_PRESENT_MODE_IMMEDIATE_KHR;
+}
+
 } // namespace
 
 void set_error_callback(ErrorCallback callback) noexcept
@@ -1919,7 +1943,14 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     const bool presentation = desc.window != nullptr;
     assert(desc.desired_swapchain_image_count != 0 && desc.desired_swapchain_image_count <= max_swapchain_images &&
            "swapchain image count must fit the wrapper's presentation context array");
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    const char* surface_extension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#elif defined(__linux__)
+    const LinuxWindow* window = static_cast<const LinuxWindow*>(desc.window);
+    assert(!window || (window->display && bool(window->x11_window) != bool(window->wayland_surface)));
+    const char* surface_extension = window && window->wayland_surface ? VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME : VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+#else
+    const char* surface_extension = nullptr;
     if (presentation)
         return {.error = Error::unsupported};
 #endif
@@ -1942,7 +1973,6 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     error = enumerate_instance_extensions({instance_extensions, max_instance_extensions}, instance_extension_count);
     if (error != Error::none)
         return fail_device_creation(state, error);
-#if defined(_WIN32)
     state->swapchain_color_space_enabled = presentation &&
         has_name({instance_extensions, instance_extension_count}, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 #if defined(NOGRAPHICSAPI_TEST_LEGACY_PRESENTATION)
@@ -1960,9 +1990,9 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     {
         const char* missing_extensions[5]{};
         uint32 missing_extension_count = 0;
-        constexpr const char* required_extensions[]{
+        const char* required_extensions[]{
             VK_KHR_SURFACE_EXTENSION_NAME,
-            VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+            surface_extension,
             VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
         };
         for (const char* name : required_extensions)
@@ -1979,10 +2009,6 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             return fail_device_creation(state, Error::unsupported, message);
         }
     }
-#else
-    constexpr bool khr_surface_maintenance1 = false;
-    constexpr bool ext_surface_maintenance1 = false;
-#endif
 #if !defined(NDEBUG)
     VkLayerProperties layers[max_instance_layers]{};
     uint32 layer_count = 0;
@@ -2001,20 +2027,18 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     if (debug_utils_available) enabled_instance_extensions[enabled_instance_extension_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     if (validation_available) enabled_layers[enabled_layer_count++] = "VK_LAYER_KHRONOS_validation";
 #endif
-#if defined(_WIN32)
     if (presentation)
     {
         if (state->swapchain_color_space_enabled)
             enabled_instance_extensions[enabled_instance_extension_count++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
         enabled_instance_extensions[enabled_instance_extension_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
-        enabled_instance_extensions[enabled_instance_extension_count++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+        enabled_instance_extensions[enabled_instance_extension_count++] = surface_extension;
         enabled_instance_extensions[enabled_instance_extension_count++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
         if (khr_surface_maintenance1)
             enabled_instance_extensions[enabled_instance_extension_count++] = VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
         if (ext_surface_maintenance1)
             enabled_instance_extensions[enabled_instance_extension_count++] = VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
     }
-#endif
 
     const VkApplicationInfo app_info{
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -2068,6 +2092,34 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         error = error_from_vk(vkCreateWin32SurfaceKHR(state->instance, &surface_info, nullptr, &state->surface), "vkCreateWin32SurfaceKHR");
         if (error != Error::none)
             return fail_device_creation(state, error);
+    }
+#elif defined(__linux__)
+    if (presentation)
+    {
+        state->window = window;
+        if (window->wayland_surface)
+        {
+            const VkWaylandSurfaceCreateInfoKHR info{
+                .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                .display = static_cast<wl_display*>(window->display),
+                .surface = static_cast<wl_surface*>(window->wayland_surface),
+            };
+            const PFN_vkCreateWaylandSurfaceKHR create = load_instance_proc<PFN_vkCreateWaylandSurfaceKHR>(state->instance, "vkCreateWaylandSurfaceKHR");
+            if (!create) return fail_device_creation(state, Error::driver_error);
+            error = error_from_vk(create(state->instance, &info, nullptr, &state->surface), "vkCreateWaylandSurfaceKHR");
+        }
+        else
+        {
+            const VkXlibSurfaceCreateInfoKHR info{
+                .sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+                .dpy = static_cast<Display*>(window->display),
+                .window = window->x11_window,
+            };
+            const PFN_vkCreateXlibSurfaceKHR create = load_instance_proc<PFN_vkCreateXlibSurfaceKHR>(state->instance, "vkCreateXlibSurfaceKHR");
+            if (!create) return fail_device_creation(state, Error::driver_error);
+            error = error_from_vk(create(state->instance, &info, nullptr, &state->surface), "vkCreateXlibSurfaceKHR");
+        }
+        if (error != Error::none) return fail_device_creation(state, error);
     }
 #endif
 
@@ -2203,7 +2255,6 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME;
     }
     enabled_device_extensions[enabled_device_extension_count++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
-#if defined(_WIN32)
     if (presentation)
     {
         enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
@@ -2217,7 +2268,6 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             enabled_device_extensions[enabled_device_extension_count++] = selected.khr_swapchain_maintenance1
                 ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME : VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
     }
-#endif
     const VkDeviceCreateInfo device_info{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &enabled_features.core,
@@ -2345,7 +2395,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         state->swapchain = new Swapchain;
         state->swapchain->state = state;
         state->swapchain->format = desc.swapchain_format;
-        state->swapchain->present_mode = desc.vsync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+        state->swapchain->present_mode = present_mode(*state, desc.vsync);
         state->swapchain->color_space = desc.swapchain_color_space == ColorSpace::extended_srgb_linear
             ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
         error = recreate_swapchain(*state->swapchain);
@@ -2565,6 +2615,24 @@ VkCompositeAlphaFlagBitsKHR choose_composite_alpha(VkCompositeAlphaFlagsKHR supp
     return static_cast<VkCompositeAlphaFlagBitsKHR>(0);
 }
 
+VkExtent2D drawable_extent([[maybe_unused]] const Device& device, const VkSurfaceCapabilitiesKHR& caps) noexcept
+{
+#if defined(__linux__)
+    if (caps.currentExtent.width == UINT_MAX)
+    {
+        // Wayland lets the client select the buffer size. Preserve zero while the drawable is suspended.
+        uint32x2 pixels = device.window->extent;
+        if (!pixels.x || !pixels.y) return {};
+        if (pixels.x < caps.minImageExtent.width) pixels.x = caps.minImageExtent.width;
+        if (pixels.y < caps.minImageExtent.height) pixels.y = caps.minImageExtent.height;
+        if (pixels.x > caps.maxImageExtent.width) pixels.x = caps.maxImageExtent.width;
+        if (pixels.y > caps.maxImageExtent.height) pixels.y = caps.maxImageExtent.height;
+        return {.width = pixels.x, .height = pixels.y};
+    }
+#endif
+    return caps.currentExtent;
+}
+
 [[nodiscard]] bool swapchain_surface_configuration_changed(const Swapchain& swapchain) noexcept
 {
     VkSurfaceCapabilitiesKHR capabilities{};
@@ -2572,7 +2640,7 @@ VkCompositeAlphaFlagBitsKHR choose_composite_alpha(VkCompositeAlphaFlagsKHR supp
         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     require_error(error, "Display surface query");
 
-    const VkExtent2D extent = capabilities.currentExtent;
+    const VkExtent2D extent = drawable_extent(*swapchain.state, capabilities);
     const uint32 variable_extent = UINT_MAX;
     return extent.width == variable_extent ||
            extent.height == variable_extent ||
@@ -2617,7 +2685,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
         return error;
     const VkSurfaceCapabilitiesKHR& capabilities = capabilities_info.surfaceCapabilities;
 
-    const VkExtent2D extent = capabilities.currentExtent;
+    const VkExtent2D extent = drawable_extent(device, capabilities);
     if (extent.width == UINT_MAX)
         return Error::unsupported;
     if ((capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0)
@@ -2782,6 +2850,9 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
     swapchain.image_count = image_count;
     swapchain.width = extent.width;
     swapchain.height = extent.height;
+#if defined(__linux__)
+    device.requested_extent = device.window->extent;
+#endif
     swapchain.transform = capabilities.currentTransform;
     swapchain.composite_alpha = composite_alpha;
     swapchain.recreate_required = false;
@@ -2835,7 +2906,7 @@ Error set_swapchain_vsync(Device* device, bool enabled) noexcept
     assert(device && !device->acquired_swapchain);
     if (!device->swapchain) return Error::unsupported;
     Swapchain& swapchain = *device->swapchain;
-    const VkPresentModeKHR requested = enabled ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+    const VkPresentModeKHR requested = present_mode(*device, enabled);
     if (swapchain.present_mode == requested) return Error::none;
     const VkPresentModeKHR previous = swapchain.present_mode;
     swapchain.present_mode = requested;
@@ -2865,7 +2936,7 @@ uint32x2 get_drawable_extent(Device* device) noexcept
     const Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device->physical_device, device->surface, &capabilities),
         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     if (error != Error::none) return {};
-    const VkExtent2D extent = capabilities.currentExtent;
+    const VkExtent2D extent = drawable_extent(*device, capabilities);
     if (extent.width == UINT_MAX || extent.height == UINT_MAX)
     {
         if (error_callback) error_callback("The display surface does not provide a fixed drawable extent.", false);
@@ -2892,6 +2963,11 @@ SwapchainFrame acquire(CommandBuffer* commands) noexcept
 
     Swapchain* swapchain = device->swapchain;
     detail::PresentContext* present_context = nullptr;
+#if defined(__linux__)
+    // Neither compositor has to invalidate the old swapchain on resize.
+    if (device->window->extent.x != device->requested_extent.x || device->window->extent.y != device->requested_extent.y)
+        swapchain->recreate_required = true;
+#endif
 
     for (;;)
     {

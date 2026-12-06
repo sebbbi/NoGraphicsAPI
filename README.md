@@ -9,7 +9,7 @@ The goal is to make GPU programming feel more like working with ordinary memory 
 GPU pointers for data, heap indices for textures, and one GPU pointer to the arguments of each draw or dispatch.
 
 Metal and Vulkan are supported native backends. CMake selects Metal on macOS/iOS and Vulkan on Windows/Linux.
-Both use the same C++ API and Slang sources. Windows and macOS include windowed examples; Linux currently supports headless use.
+Both use the same C++ API and Slang sources. Linux supports headless, Wayland and X11 devices.
 
 ## What changes from classic rendering?
 
@@ -169,6 +169,21 @@ Mesa RADV and ANV [26.2+](https://docs.mesa3d.org/relnotes/26.2.0.html) expose t
 on the reported Linux/SteamOS targets.
 
 See [known driver issues](docs/known-driver-issues.md) for observed problems and workarounds.
+
+## Linux installation and quick start
+
+Use GCC or Clang on x86-64, CMake 3.24+, the Vulkan loader and Vulkan headers 1.4.357+.
+The windowed examples and presentation test use SDL 3.2+. Their shaders need Python 3.9+, Slang 2026.14.1+ and SPIRV-Tools 2026.3+.
+
+```sh
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DNOGRAPHICSAPI_BUILD_EXAMPLES=ON -DNOGRAPHICSAPI_BUILD_TESTS=ON
+cmake --build build-linux --parallel
+ctest --test-dir build-linux -R '^test_presentation$' --output-on-failure
+build-linux/examples/triangle/example_triangle
+```
+
+Set `SDL_VIDEO_DRIVER=wayland` or `SDL_VIDEO_DRIVER=x11` to select a backend in the examples.
+The library itself accepts [native window handles](docs/vulkan-support.md) and has no SDL dependency.
 
 ## macOS installation and quick start
 

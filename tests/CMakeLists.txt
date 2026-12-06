@@ -1,5 +1,16 @@
 find_package(Threads REQUIRED)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(SDL3 3.2 QUIET CONFIG)
+    if(SDL3_FOUND)
+        add_executable(test_presentation presentation_linux_test.cpp)
+        NoGraphicsAPI_disable_exceptions(test_presentation)
+        target_link_libraries(test_presentation PRIVATE NoGraphicsAPI::NoGraphicsAPI NoGraphicsAPIUtility::types SDL3::SDL3)
+        add_test(NAME test_presentation COMMAND test_presentation)
+        set_tests_properties(test_presentation PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+    endif()
+endif()
+
 add_executable(test_shader_package shader_package_test.cpp)
 NoGraphicsAPI_disable_exceptions(test_shader_package)
 target_link_libraries(test_shader_package PRIVATE NoGraphicsAPI::NoGraphicsAPI)

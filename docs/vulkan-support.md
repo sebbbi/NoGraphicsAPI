@@ -12,9 +12,8 @@ The result has no public descriptor sets, descriptor pools, descriptor-set layou
 layouts, render passes, or framebuffers. Vulkan objects still exist where the driver requires them,
 but they do not shape the application-facing model.
 
-The current backend targets desktop Vulkan 1.4. MoltenVK is intentionally unsupported, and Win32 is
-the only presentation backend. Headless library builds are supported on the other configured
-desktop platforms.
+The Vulkan 1.4 backend supports headless devices and native presentation on Win32, Wayland and X11.
+Apple platforms use the Metal backend.
 
 ## Vulkan feature surface
 
@@ -36,7 +35,7 @@ conventional feature checked by device creation.
 | 64-bit timestamps (optional) | Supported queues capture GPU markers; `read_timestamps(pool)` retrieves them into CPU memory after submission completion. |
 | Shader and layout features | Scalar layout, float16, 16-bit storage access, draw parameters, and independent blending. |
 | Texture features | Compression is reported through `DeviceCaps`; exact format and usage support is queried with `supports_texture_format`. |
-| Win32 WSI | `VK_KHR_surface`, `VK_KHR_win32_surface`, `VK_KHR_get_surface_capabilities2`, and `VK_KHR_swapchain`. |
+| Presentation | `VK_KHR_surface`, `VK_KHR_get_surface_capabilities2`, `VK_KHR_swapchain` and the Win32, Wayland or Xlib surface extension. |
 
 Windowed devices use `VK_KHR_surface_maintenance1` and [`VK_KHR_swapchain_maintenance1`][swapchain-maintenance]
 when available, with the original EXT variants also accepted. Swapchain maintenance supplies a completion
@@ -323,6 +322,12 @@ timeline values complete. Applications normally tick it once per frame. At shutd
 
 The backend does not recycle application allocator entries or descriptor slots; `wait_idle()` remains
 an intentional whole-device drain.
+
+On Linux, pass a pointer to a `gpu::LinuxWindow` as `DeviceDesc::window`. Set `display` and either `wayland_surface`
+or `x11_window`, and keep the structure and native handles alive until device destruction.
+Update `extent` in drawable pixels on the event thread after a resize. Wayland takes the image size from this field.
+X11 uses the surface size reported by Vulkan. SDL3 users can initialize the structure with `gpu::init_linux_window`
+from `<NoGraphicsAPIUtility/sdl3_linux.hpp>`. With VSync disabled, Wayland uses mailbox and X11 uses immediate presentation.
 
 For presentation, `acquire(commands)` returns a swapchain-owned `RenderView` and extent, or an empty frame
 while the drawable extent is zero. Later command buffers in the same submission may also access the image.

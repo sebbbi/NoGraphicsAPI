@@ -1,13 +1,14 @@
 # Building and integration
 
 See the README for [Windows](../README.md#windows-installation-and-quick-start),
+[Linux](../README.md#linux-installation-and-quick-start),
 [macOS](../README.md#macos-installation-and-quick-start), and [hardware requirements](../README.md#hardware-requirements).
 CMake selects native Metal 4 on Apple platforms and Vulkan elsewhere. Apple devices require OS 26+ and Apple GPU family 7 or newer.
 
 | Target | Toolchain |
 | --- | --- |
 | Windows x86-64 | MSVC or clang-cl. |
-| Linux x86-64 | GCC or Clang; headless library and tests. |
+| Linux x86-64 | GCC or Clang and Vulkan headers. SDL 3.2+ for the windowed examples and presentation test. |
 | macOS 26+ ARM64 | Xcode 26+ SDK and Metal compiler. |
 | iOS/iPadOS 26+ ARM64 | Xcode 26+ with the device SDK. |
 

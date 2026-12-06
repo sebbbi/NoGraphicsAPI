@@ -47,7 +47,7 @@ VkResult enumerate_extensions(gpu::Span<const char* const> names, uint32* count,
     const uint32 written = *count < names.size ? *count : uint32(names.size);
     for (uint32 index = 0; index < written; ++index)
     {
-        values[index] = {};
+        values[index] = {.specVersion = 1};
         snprintf(values[index].extensionName, sizeof(values[index].extensionName), "%s", names.data[index]);
     }
     *count = written;
@@ -388,15 +388,23 @@ void extension_failures(gpu::Device* device) noexcept
     hide_address_commands = false;
     unchanged(before);
 
+#if defined(_WIN32) || defined(__linux__)
 #if defined(_WIN32)
-    const char* missing_surface[]{VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME};
+    const char* native_extension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+    void* window = reinterpret_cast<void*>(uintptr(1));
+#else
+    const char* native_extension = VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+    gpu::LinuxWindow native{.display = reinterpret_cast<void*>(uintptr(1)), .x11_window = 1};
+    void* window = &native;
+#endif
+    const char* missing_surface[]{native_extension, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME};
     advertised_instance_extensions = missing_surface;
     arm(nullptr);
-    init = gpu::create_device({.window = reinterpret_cast<void*>(uintptr(1))});
+    init = gpu::create_device({.window = window});
     check(!init.device && init.error == gpu::Error::unsupported && reports == 1, "missing instance extensions fail before creating a window surface");
     check(strstr(diagnostic, VK_KHR_SURFACE_EXTENSION_NAME) && !strstr(diagnostic, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
         && !strstr(diagnostic, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME), "instance diagnostic omits optional surface maintenance extensions");
-    check(!strstr(diagnostic, VK_KHR_WIN32_SURFACE_EXTENSION_NAME) && !strstr(diagnostic, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
+    check(!strstr(diagnostic, native_extension) && !strstr(diagnostic, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
         && !strstr(diagnostic, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME), "instance diagnostic omits available and unused optional extensions");
     advertised_instance_extensions = {};
     unchanged(before);

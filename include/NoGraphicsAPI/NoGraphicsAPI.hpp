@@ -482,15 +482,26 @@ struct DeviceCaps
 
 enum class ColorSpace : uint32 { srgb, extended_srgb_linear };
 
-// Win32 windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's message-pump thread.
+#if defined(__linux__)
+// Supply a display and exactly one native window handle. Keep extent current in drawable pixels on Wayland.
+struct LinuxWindow
+{
+    void* display = nullptr; // wl_display* or Display*
+    void* wayland_surface = nullptr; // wl_surface*
+    unsigned long x11_window = 0; // Xlib Window
+    uint32x2 extent{};
+};
+#endif
+
+// Vulkan windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's event thread.
 // Metal calls may use a render thread; synchronize CAMetalLayer access with native UI/layer changes.
 // The window/layer must outlive the device. Other calls follow the object-level threading contract below.
 struct DeviceDesc
 {
-    void* window = nullptr; // HWND on Windows; CAMetalLayer* on macOS/iOS. Null creates a headless device.
+    void* window = nullptr; // HWND, LinuxWindow*, or CAMetalLayer*. Null creates a headless device.
     Format swapchain_format = Format::undefined;
     ColorSpace swapchain_color_space = ColorSpace::srgb;
-    bool vsync = true; // Vulkan FIFO when on, immediate when off. iOS requires on.
+    bool vsync = true; // Vulkan FIFO when on, mailbox on Wayland or immediate elsewhere when off. iOS requires on.
     uint32 desired_swapchain_image_count = 2; // Vulkan: 1..8 presentation contexts. Metal clamps to 2..3 drawables.
     bool steam_overlay_compatibility = false; // macOS only: allow drawable texture views and use classic Metal presentation.
     // Counts are capped to each family's capacity. A nonzero request requires that kind of queue to be available.
