@@ -546,12 +546,9 @@ static void run_multiple_queues(Fixture& fixture, uint32 queue_index = 1)
 
 static void run_max_pending_batches(Fixture& fixture, uint32 max_pending_batches)
 {
-    if (get_device_caps(fixture.device).queue_count < 2) return;
     fixture.ring = UploadQueue(fixture.device, 1024, 0, max_pending_batches);
     TimelineSemaphore* gate = create_timeline_semaphore(fixture.device);
     if (!gate) { check(false, "retirement gate initializes"); return; }
-    CommandPool* release_pool = create_command_pool(fixture.device);
-    if (!release_pool) { check(false, "retirement release pool initializes"); destroy_timeline_semaphore(gate); return; }
     CommandBuffer* blocked = begin_commands(fixture.pool);
     end_commands(blocked);
     submit(fixture.device, {.commands = {blocked}, .waits = {{.semaphore = gate, .value = 1}},
@@ -569,9 +566,7 @@ static void run_max_pending_batches(Fixture& fixture, uint32 max_pending_batches
     check(!fixture.ring.stats().capacity && moved.stats().pending_batches == max_pending_batches, "move construction preserves submitted batches");
     fixture.ring = static_cast<UploadQueue&&>(moved);
     check(!moved.stats().capacity && fixture.ring.stats().pending_batches == max_pending_batches, "move assignment preserves submitted batches");
-    CommandBuffer* release = begin_commands(release_pool);
-    end_commands(release);
-    submit(fixture.device, {.commands = {release}, .completion = {.semaphore = gate, .value = 1}}, 1);
+    signal_timeline({.semaphore = gate, .value = 1});
     const uint32 final_value = 0x1973abcd;
     fixture.ring.upload_buffer({.gpu = fixture.buffer.range.gpu + 256, .size = sizeof(final_value)}, {&final_value, sizeof(final_value)});
     check(fixture.ring.stats().pending_batches < max_pending_batches && fixture.ring.stats().pending_operations == 1,
@@ -579,9 +574,7 @@ static void run_max_pending_batches(Fixture& fixture, uint32 max_pending_batches
     memcpy(fixture.expected + guard_bytes + 256, &final_value, sizeof(final_value));
     fixture.ring.wait();
     wait_timeline(fixture.completion);
-    wait_timeline({.semaphore = gate, .value = 1});
     reset_command_pool(fixture.pool);
-    destroy_command_pool(release_pool);
     destroy_timeline_semaphore(gate);
     read_results(fixture);
 }

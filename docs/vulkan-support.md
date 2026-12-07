@@ -185,8 +185,9 @@ See Vulkan's [memory aliasing rules](https://docs.vulkan.org/spec/latest/chapter
 
 Each draw, mesh draw, and dispatch accepts a GPU root pointer. The backend pushes that eight-byte
 address with `vkCmdPushDataEXT` on native heaps or `vkCmdPushConstants` on descriptor buffers;
-it neither allocates storage nor copies the root structure. Only the address occupies push constants, so
-16-bit root members are loaded from GPU memory independently of `DeviceCaps::storage_push_constant16`.
+it neither allocates storage nor copies the root structure. Check `DeviceCaps::storage_root16` before using 16-bit root members.
+Native heaps enable `uniformAndStorageBuffer16BitAccess` when advertised. Descriptor-buffer shaders read roots through
+storage pointers using the baseline `storageBuffer16BitAccess` feature.
 One root is shared by all active graphics stages. Roots may contain typed GPU pointers, texture and
 sampler indices, and scalar, vector and matrix values.
 

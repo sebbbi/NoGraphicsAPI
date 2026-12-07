@@ -60,6 +60,7 @@ Metal 4 selects textures using `baseResourceID + index`.
 Roots share a constant-buffer layout on both targets:
 
 - Keep the root layout and total byte size 16-byte aligned. Each bound address must also meet the device's root alignment.
+- Use 16-bit float or integer root members only when `DeviceCaps::storage_root16` is true. Metal supports them on all target devices.
 - Align 32-bit two-component vectors to eight bytes and four-component vectors to 16 bytes.
   Scalars and pointers use their natural alignment. Add explicit padding to the shared C++/Slang declaration.
 - Use `float4`/`uint4` instead of three-component root vectors. Inline row-major matrices have four columns

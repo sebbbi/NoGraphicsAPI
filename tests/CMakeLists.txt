@@ -341,6 +341,16 @@ add_test(NAME test_root_data_aligned COMMAND test_root_data ${root_aligned_code}
 set_tests_properties(test_root_data test_root_data_aligned PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 
+set(root_storage16_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/root_storage16.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
+NoGraphicsAPI_compile_slang(${root_storage16_code} ${CMAKE_CURRENT_SOURCE_DIR}/root_storage16.slang computeMain compute
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/root_storage16_shared.h)
+add_executable(test_root_storage16 root_storage16_test.cpp ${root_storage16_code})
+NoGraphicsAPI_disable_exceptions(test_root_storage16)
+target_link_libraries(test_root_storage16 PRIVATE NoGraphicsAPI::NoGraphicsAPI NoGraphicsAPIUtility::types)
+target_compile_definitions(test_root_storage16 PRIVATE NOGRAPHICSAPI_ROOT_STORAGE16_PATH="${root_storage16_code}")
+add_test(NAME test_root_storage16 COMMAND test_root_storage16)
+set_tests_properties(test_root_storage16 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+
 set(shader_abi_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/shader_abi.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
 NoGraphicsAPI_compile_slang(${shader_abi_code} ${CMAKE_CURRENT_SOURCE_DIR}/shader_abi.slang computeMain compute
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shader_abi_shared.h)
@@ -400,7 +410,7 @@ if(NOT APPLE)
 
     set(descriptor_buffer_tests test_barrier_batch test_command_addresses test_texture_copy test_texture_alias test_root_data test_task_shader test_render_continuation
         test_command_context test_timeline_retirement test_multithreading test_queue_families test_shader_abi)
-    list(APPEND descriptor_buffer_tests test_texture_views)
+    list(APPEND descriptor_buffer_tests test_texture_views test_root_storage16)
     if(WIN32)
         list(APPEND descriptor_buffer_tests test_presentation)
     endif()

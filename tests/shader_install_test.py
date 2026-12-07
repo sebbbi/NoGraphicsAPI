@@ -34,6 +34,8 @@ def main():
             path.write_text(path.read_text().replace(old, new))
         (source / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.24)
 project(InstalledConsumer LANGUAGES CXX)
+# GNU ld splits the fixture's paths containing spaces in its link dependency file.
+set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)
 find_package(NoGraphicsAPI CONFIG REQUIRED)
 find_package(NoGraphicsAPIUtility CONFIG REQUIRED)
 set(consume "${CMAKE_CURRENT_BINARY_DIR}/consume.${NOGRAPHICSAPI_SHADER_EXTENSION}")

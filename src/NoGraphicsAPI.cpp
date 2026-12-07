@@ -1364,7 +1364,7 @@ GpuHeap Device::allocate_descriptor_heap(VkDeviceSize size, DescriptorHeapType t
             return {};
         }
         const VkDeviceAddress address = align_up(heap->backing.address, alignment);
-        return {.range = {.cpu = static_cast<byte*>(heap->backing.mapped) + address - heap->backing.address,
+        return {.range = {.cpu = static_cast<byte*>(heap->backing.mapped) + (address - heap->backing.address),
                           .gpu = reinterpret_cast<byte*>(static_cast<uintptr>(address)), .size = size}, .owner = heap};
     }
     const VkDeviceSize resource_alignment = heap_properties.imageDescriptorAlignment > heap_properties.bufferDescriptorAlignment
@@ -1594,6 +1594,7 @@ struct Candidate
     bool texture_compression_etc2 = false;
     bool storage_input_output16 = false;
     bool storage_push_constant16 = false;
+    bool uniform_buffer16 = false;
     bool khr_swapchain_maintenance1 = false;
     bool swapchain_maintenance = false;
     bool relative_present = false;
@@ -1753,6 +1754,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     result.texture_compression_etc2 = features.core.features.textureCompressionETC2 == VK_TRUE;
     result.storage_input_output16 = features.vulkan11.storageInputOutput16 == VK_TRUE;
     result.storage_push_constant16 = features.vulkan11.storagePushConstant16 == VK_TRUE;
+    result.uniform_buffer16 = native_heap && features.vulkan11.uniformAndStorageBuffer16BitAccess == VK_TRUE;
     result.khr_swapchain_maintenance1 = khr_swapchain_maintenance1;
     result.relative_present = features.present_timing.presentAtRelativeTime == VK_TRUE;
     result.swapchain_maintenance = surface && features.swapchain_maintenance1.swapchainMaintenance1 == VK_TRUE;
@@ -2194,6 +2196,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     enabled_features.core.features.multiDrawIndirect = VK_TRUE;
     enabled_features.core.features.drawIndirectFirstInstance = VK_TRUE;
     enabled_features.vulkan11.storageBuffer16BitAccess = VK_TRUE;
+    enabled_features.vulkan11.uniformAndStorageBuffer16BitAccess = selected.uniform_buffer16;
     enabled_features.vulkan11.storageInputOutput16 = selected.storage_input_output16;
     enabled_features.vulkan11.storagePushConstant16 = selected.storage_push_constant16;
     enabled_features.vulkan11.shaderDrawParameters = VK_TRUE;
@@ -2389,6 +2392,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         .storage_input_output16 = selected.storage_input_output16,
         .indirect_mesh_draw = true,
         .storage_push_constant16 = selected.storage_push_constant16,
+        .storage_root16 = !selected.descriptor_heap || selected.uniform_buffer16,
     };
     if (presentation)
     {
