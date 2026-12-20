@@ -491,6 +491,10 @@ struct LinuxWindow
     void* wayland_surface = nullptr; // wl_surface*
     unsigned long x11_window = 0; // Xlib Window
     uint32x2 extent{};
+
+    bool direct_display = false;
+    uint32 display_index = 0;
+    uint32 refresh_millihertz = 0;
 };
 #endif
 
