@@ -149,8 +149,11 @@ Driver versions identify checked configurations or minimum requirements (`+`); l
 | NVIDIA Ada Lovelace | Windows / NVIDIA 616.64 | [RTX 40 series](https://vulkan.gpuinfo.org/displayreport.php?id=51469) | ReBAR | Native heap |
 | NVIDIA Blackwell | Windows / NVIDIA 616.64 | [RTX 50 series](https://vulkan.gpuinfo.org/displayreport.php?id=51573) | ReBAR | Native heap |
 | Intel Arc (iGPU) | Windows / Intel | Xe3 | UMA | Descriptor-buffer fallback |
-| Intel Arc (iGPU/dGPU) | Windows / Intel | Xe1, Xe2 | UMA / ReBAR | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Windows / Intel | Xe1, Xe2\* | UMA / ReBAR | Descriptor-buffer fallback |
 | Intel Arc (iGPU/dGPU) | Linux / Mesa ANV 26.2+ | Xe1, Xe2, Xe3 | UMA / ReBAR | Native heap |
+
+\* Intel Xe1 and Xe2 Windows drivers have known issues with Vulkan buffer device address (BDA) loads. Intel is working on a driver fix.
+Workaround: load individual fields directly instead of loading large structs. Linux drivers do not have this bug.
 
 Fallback rows require the descriptor-buffer opt-in in both device creation and shader compilation.
 Both paths still require the other features in the Vulkan implementation notes. Mapped heaps require coherent CPU-visible GPU memory.
@@ -163,8 +166,7 @@ into GPU-only heaps. Texture heaps are unaffected by PCIe ReBAR.
 [AMD Adrenalin 26.12.1](https://www.amd.com/en/resources/support-articles/release-notes/rn-rad-win-26-12-1.html)
 is the **minimum supported Windows driver for RDNA 2 iGPUs and dGPUs**. Its PETAFAB crash fix resolves the RDNA 2 driver issue affecting NoGraphicsAPI.
 These GPUs require the descriptor-buffer fallback.
-Intel Arc B390 is tested on Windows; older Arc GPUs may still need driver fixes for flawless operation on Windows.
-Intel Windows drivers require the descriptor-buffer fallback. Intel Arc, including older GPUs, is confirmed working on Linux.
+Intel Arc B390 is tested on Windows. Intel Windows drivers require the descriptor-buffer fallback.
 
 [Pascal / GTX 10](https://vulkan.gpuinfo.org/displayreport.php?id=51084) lacks the required extensions.
 Mesa RADV and ANV [26.2+](https://docs.mesa3d.org/relnotes/26.2.0.html) expose the required extensions
