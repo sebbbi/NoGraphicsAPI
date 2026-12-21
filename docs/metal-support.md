@@ -47,6 +47,10 @@ texture and sampler heaps with indexed write/copy operations; Vulkan keeps its m
 storage behind the same interface. Applications still own the slots and must retain their contents
 and referenced textures until GPU use finishes.
 
+`TextureDesc::srgb_views` allows paired sRGB/UNORM sampled and attachment views; select attachment formats with `RenderViewDesc::format`.
+Metal uses the native sRGB pairing without the general pixel-format-view usage flag, so render-target compression remains eligible.
+General compatible reinterpretations require `TextureDesc::mutable_format`.
+
 Stock Slang has no texture-pool indexing operator. The shared shader header supplies the handle
 reinterpretation, following the tested [MSL heap experiment](https://github.com/sebbbi/msl_heap).
 `gpu_texture<T>(index)` and `gpu_sampler(index)` inline on both backends; no Slang fork is required.
@@ -98,10 +102,8 @@ The flag has no effect on Vulkan, iOS or headless devices.
 Use three drawables to keep scanout from starving a two-frame renderer on Apple displays.
 `set_present_interval()` supplies a minimum drawable duration when display synchronization is enabled. Both direct Metal 4 presentation
 and the classic Steam hook honor it. Zero restores ordinary presentation; the call adds no CPU sleep.
-Applications driving a layer with `CAMetalDisplayLink` pass each update's drawable to `acquire_metal_drawable()` instead of `acquire()`.
-The drawable must belong to the device's layer and match its current format. The backend retains it until submission;
-the caller owns display-link scheduling and rejects stale updates after surface changes. These drawables use ordinary presentation,
-ignoring `set_present_interval()`, as required by Core Animation. The Steam bridge and drawable-readiness synchronization are unchanged.
+`acquire()` obtains a drawable from the device's layer. Applications can submit offscreen work before acquiring the drawable
+for the final presentation pass. Display-link scheduling belongs to the application.
 
 ## Synchronization
 

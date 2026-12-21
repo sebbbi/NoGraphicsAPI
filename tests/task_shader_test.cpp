@@ -162,7 +162,7 @@ int main(int argc, char** argv)
         fprintf(stderr, "Usage: %s [--direct-only]\n", argv[0]);
         return 1;
     }
-    const gpu::DeviceInit initialized = gpu::create_device({.timestamp_query_count = 0});
+    const gpu::DeviceInit initialized = gpu::create_device({.timestamp_query_count = 0, .allow_descriptor_buffer_fallback = true});
     if (initialized.error == gpu::Error::unsupported) return 77;
     if (initialized.error != gpu::Error::none) return 1;
     Fixture fixture{.device = initialized.device};

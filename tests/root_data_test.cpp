@@ -19,7 +19,7 @@ static gpu::PSO* load_compute(gpu::Device* device, const char* path, uint32 thre
 
 int main(int argc, char** argv)
 {
-    gpu::DeviceInit init = gpu::create_device();
+    gpu::DeviceInit init = gpu::create_device({.allow_descriptor_buffer_fallback = true});
     if (init.error == gpu::Error::unsupported) return 77;
     if (init.error != gpu::Error::none) return 1;
     gpu::Device* device = init.device;

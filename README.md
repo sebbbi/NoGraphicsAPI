@@ -1,7 +1,7 @@
 # NoGraphicsAPI
 
 NoGraphicsAPI is a C++20 graphics library for **Metal 4** devices and **Vulkan 1.4** devices with
-**`VK_EXT_mesh_shader`** and either **`VK_EXT_descriptor_heap`** or **`VK_EXT_descriptor_buffer`**.
+**`VK_EXT_mesh_shader`** and **`VK_EXT_descriptor_heap`**, with an optional **`VK_EXT_descriptor_buffer`** fallback.
 It implements the ideas in Sebastian Aaltonen's [*No Graphics API*](https://www.sebastianaaltonen.com/blog/no-graphics-api)
 with GPU pointers, descriptor heaps, and shared Slang shaders.
 
@@ -38,10 +38,6 @@ still needs. NoGraphicsAPI makes that alternative data model the foundation of t
 This is a low-level library: the application still owns allocation policy, resource lifetime, and
 GPU synchronization. The optional NoGraphicsAPIUtility library supplies shared shader types, math,
 allocators, upload queues, and deferred deletion without making them part of the graphics API.
-
-Textures with `srgb_views` allow their paired sRGB/UNORM sampled and attachment views; select attachment formats with `RenderViewDesc::format`.
-Vulkan supplies the two-format image view list. Metal uses the native sRGB pairing without the general pixel-format-view usage flag,
-so render-target compression remains eligible. General compatible reinterpretations still require `mutable_format`.
 
 Initialization and resource creation failures return an error or an empty handle.
 Ordinary frame operations, including draws, dispatches, and descriptor writes, return no error codes; native results are checked with debug assertions.
@@ -124,36 +120,39 @@ Intel Macs, Simulator, tvOS and visionOS are not supported targets.
 The Vulkan backend targets little-endian x86-64; utility math requires AVX2 and FMA.
 Vulkan 1.4 alone is insufficient. Required extensions include:
 
-- [`VK_EXT_descriptor_heap`][descriptor-heap] with `VK_KHR_shader_untyped_pointers`, or `VK_EXT_descriptor_buffer` — application-owned descriptor storage.
+- [`VK_EXT_descriptor_heap`][descriptor-heap] with `VK_KHR_shader_untyped_pointers` — application-owned descriptor storage.
 - [`VK_EXT_mesh_shader`][mesh-shader] — task and mesh shaders.
 
 [`VK_KHR_device_address_commands`][address-commands] is optional: without it, command addresses resolve to backing buffers and offsets.
+Applications can explicitly [enable descriptor-buffer fallback](docs/slang.md#build-and-stage-artifacts) in device creation and shader compilation.
+The default compiles each shader once and rejects GPUs/drivers without native descriptor heaps at startup.
 [`VK_KHR_unified_image_layouts`][unified-layouts] is optional and makes the backend's common image layout efficient.
 See the [Vulkan implementation](docs/vulkan-support.md) for the complete feature contract.
 
 Missing required extensions are the main reason for unsupported GPUs below; the remaining
 [requirements](docs/vulkan-support.md#vulkan-feature-surface) are more widely supported on recent GPUs.
 
-The table preserves the driver reports checked on **5 September 2026**. These are compatibility
-snapshots, not a live driver list. The checked Windows packages were
-[AMD Adrenalin 26.9.1](https://www.amd.com/en/resources/support-articles/release-notes/RN-RAD-WIN-26-9-1.html)
-and [NVIDIA 616.64 WHQL](https://us.download.nvidia.com/Windows/616.64/616.64-win11-win10-release-notes.pdf).
+The table combines driver capability reports with confirmed PETAFAB testing, updated **21 December 2026**.
+Driver versions identify checked configurations or minimum requirements (`+`); linked capability reports may predate the tested drivers.
 
-| Architecture | Driver snapshot | Products | CPU-visible heap | Native descriptor-heap extensions |
+| Architecture | OS / driver | Products | CPU-visible heap | Supported descriptor path |
 | --- | --- | --- | --- | --- |
-| AMD RDNA 2 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 6000][rdna2-rebar] | ReBAR | 🔴 Unsupported |
-| AMD RDNA 2 (iGPU) | Windows / Adrenalin 26.9.1 | [600M](https://vulkan.gpuinfo.org/displayreport.php?id=47714) | UMA | 🔴 Unsupported |
-| AMD RDNA 2 (iGPU) | Linux / Mesa RADV 26.2+ | [Steam Deck](https://vulkan.gpuinfo.org/displayreport.php?id=51189) | UMA | Supported |
-| AMD RDNA 3 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 7000](https://vulkan.gpuinfo.org/displayreport.php?id=51443) | ReBAR | Supported |
-| AMD RDNA 3 (iGPU) | Windows / Adrenalin 26.9.1 | [700M](https://vulkan.gpuinfo.org/displayreport.php?id=49646) | UMA | Supported |
-| AMD RDNA 4 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 9000](https://vulkan.gpuinfo.org/displayreport.php?id=51293) | ReBAR | Supported |
-| NVIDIA Turing | Windows / NVIDIA 616.64 | [GTX 16 series][gtx16] | [256MB][turing-rebar] | Supported |
-| NVIDIA Turing | Windows / NVIDIA 616.64 | [RTX 20 series][turing] | [256MB][turing-rebar] | Supported |
-| NVIDIA Ampere | Windows / NVIDIA 616.64 | [RTX 30 series](https://vulkan.gpuinfo.org/displayreport.php?id=51549) | ReBAR | Supported |
-| NVIDIA Ada Lovelace | Windows / NVIDIA 616.64 | [RTX 40 series](https://vulkan.gpuinfo.org/displayreport.php?id=51469) | ReBAR | Supported |
-| NVIDIA Blackwell | Windows / NVIDIA 616.64 | [RTX 50 series](https://vulkan.gpuinfo.org/displayreport.php?id=51573) | ReBAR | Supported |
+| AMD RDNA 2 (dGPU) | Windows / Adrenalin 26.12.1+ | [RX 6000][rdna2-rebar] | ReBAR | Descriptor-buffer fallback |
+| AMD RDNA 2 (iGPU) | Windows / Adrenalin 26.12.1+ | [600M](https://vulkan.gpuinfo.org/displayreport.php?id=47714) | UMA | Descriptor-buffer fallback |
+| AMD RDNA 2 (iGPU) | Linux / Mesa RADV 26.2+ | [Steam Deck](https://vulkan.gpuinfo.org/displayreport.php?id=51189) | UMA | Native heap |
+| AMD RDNA 3 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 7000](https://vulkan.gpuinfo.org/displayreport.php?id=51443) | ReBAR | Native heap |
+| AMD RDNA 3 (iGPU) | Windows / Adrenalin 26.9.1 | [700M](https://vulkan.gpuinfo.org/displayreport.php?id=49646) | UMA | Native heap |
+| AMD RDNA 4 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 9000](https://vulkan.gpuinfo.org/displayreport.php?id=51293) | ReBAR | Native heap |
+| Intel Arc (iGPU) | Windows / Intel | B390 (tested) | UMA | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Windows / Intel | Older Arc GPUs (driver caveats below) | UMA / ReBAR | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Linux / Mesa ANV 26.2+ | Arc GPUs, including older models (confirmed) | UMA / ReBAR | Native heap |
+| NVIDIA Turing | Windows / NVIDIA 616.64 | [GTX 16 series][gtx16] | [256MB][turing-rebar] | Native heap |
+| NVIDIA Turing | Windows / NVIDIA 616.64 | [RTX 20 series][turing] | [256MB][turing-rebar] | Native heap |
+| NVIDIA Ampere | Windows / NVIDIA 616.64 | [RTX 30 series](https://vulkan.gpuinfo.org/displayreport.php?id=51549) | ReBAR | Native heap |
+| NVIDIA Ada Lovelace | Windows / NVIDIA 616.64 | [RTX 40 series](https://vulkan.gpuinfo.org/displayreport.php?id=51469) | ReBAR | Native heap |
+| NVIDIA Blackwell | Windows / NVIDIA 616.64 | [RTX 50 series](https://vulkan.gpuinfo.org/displayreport.php?id=51573) | ReBAR | Native heap |
 
-This table records the native descriptor-heap path; `VK_EXT_descriptor_buffer` can support drivers missing those extensions.
+Fallback rows require the descriptor-buffer opt-in in both device creation and shader compilation.
 Both paths still require the other features in the Vulkan implementation notes. Mapped heaps require coherent CPU-visible GPU memory.
 Enable PCIe ReBAR where available on discrete GPUs; integrated GPUs use UMA, with heap sizes depending on system configuration.
 
@@ -161,10 +160,13 @@ GPUs without PCIe ReBAR support provide up to 256 MB of CPU-visible data heap me
 but applications must minimize CPU-visible data. GPU-only heaps have no ReBAR-related size limit; use copy commands to copy data
 into GPU-only heaps. Texture heaps are unaffected by PCIe ReBAR.
 
-The checked Windows RDNA 2 reports lack native descriptor-heap support; they must use the descriptor-buffer path.
+[AMD Adrenalin 26.12.1](https://www.amd.com/en/resources/support-articles/release-notes/rn-rad-win-26-12-1.html)
+is the **minimum supported Windows driver for RDNA 2 iGPUs and dGPUs**. Its PETAFAB crash fix resolves the RDNA 2 driver issue affecting NoGraphicsAPI.
+These GPUs require the descriptor-buffer fallback.
+Intel Arc B390 is tested on Windows; older Arc GPUs may still need driver fixes for flawless operation on Windows.
+Intel Windows drivers require the descriptor-buffer fallback. Intel Arc, including older GPUs, is confirmed working on Linux.
+
 [Pascal / GTX 10](https://vulkan.gpuinfo.org/displayreport.php?id=51084) lacks the required extensions.
-Intel Windows runtime support has not been verified here; the checked
-[Arc report](https://vulkan.gpuinfo.org/displayreport.php?id=51355) lacks the native descriptor-heap extensions.
 Mesa RADV and ANV [26.2+](https://docs.mesa3d.org/relnotes/26.2.0.html) expose the required extensions
 on the reported Linux/SteamOS targets.
 

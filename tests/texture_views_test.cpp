@@ -4,7 +4,7 @@
 int main()
 {
     using namespace gpu;
-    const DeviceInit init = create_device({.timestamp_query_count = 0});
+    const DeviceInit init = create_device({.timestamp_query_count = 0, .allow_descriptor_buffer_fallback = true});
     if (init.error == Error::unsupported) return 77;
     if (!init.device) return 1;
     Device* device = init.device;

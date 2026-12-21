@@ -100,7 +100,7 @@ native presentation synchronization and image transitions.
 
 ## Native API requirements and limits
 
-Vulkan requires `VK_EXT_descriptor_heap` with `VK_KHR_shader_untyped_pointers`, or `VK_EXT_descriptor_buffer`,
+Vulkan requires `VK_EXT_descriptor_heap` with `VK_KHR_shader_untyped_pointers` by default, or an explicitly enabled `VK_EXT_descriptor_buffer` fallback,
 plus `VK_EXT_mesh_shader` and the core features documented in
 [Vulkan support](vulkan-support.md). Descriptor-heap pipelines use no `VkDescriptorSetLayout`,
 `VkDescriptorPool`, `VkDescriptorSet` or `VkPipelineLayout`.

@@ -274,6 +274,28 @@ uint64 divide_up(uint64 value, uint64 divisor) noexcept
     return value / divisor + (value % divisor != 0 ? 1u : 0u);
 }
 
+[[nodiscard]] constexpr Format srgb_view_pair(Format format) noexcept
+{
+    switch (format)
+    {
+    case Format::r8_srgb: return Format::r8_unorm;
+    case Format::r8_unorm: return Format::r8_srgb;
+    case Format::rg8_srgb: return Format::rg8_unorm;
+    case Format::rg8_unorm: return Format::rg8_srgb;
+    case Format::rgba8_srgb: return Format::rgba8_unorm;
+    case Format::rgba8_unorm: return Format::rgba8_srgb;
+    case Format::bgra8_srgb: return Format::bgra8_unorm;
+    case Format::bgra8_unorm: return Format::bgra8_srgb;
+    case Format::astc_4x4_srgb: return Format::astc_4x4_unorm;
+    case Format::astc_4x4_unorm: return Format::astc_4x4_srgb;
+    case Format::bc3_srgb: return Format::bc3_unorm;
+    case Format::bc3_unorm: return Format::bc3_srgb;
+    case Format::bc7_srgb: return Format::bc7_unorm;
+    case Format::bc7_unorm: return Format::bc7_srgb;
+    default: return Format::undefined;
+    }
+}
+
 constexpr bool compatible_view_formats(Format image_format, Format view_format) noexcept
 {
     if (image_format == view_format) return true;
@@ -1633,13 +1655,19 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     const bool unified_image_layouts_extension = has_name(
         {extensions, extension_count},
         VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
-    const bool heap_extension = has_name({extensions, extension_count}, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
-    const bool untyped_extension = has_name({extensions, extension_count}, VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME);
-    bool native_heap = heap_extension && untyped_extension;
 #if defined(NOGRAPHICSAPI_TEST_DESCRIPTOR_BUFFER)
-    native_heap = false;
+    const bool heap_extension = false;
+#else
+    const bool heap_extension = has_name({extensions, extension_count}, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
 #endif
-    if (!native_heap && !has_name({extensions, extension_count}, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME))
+    const bool untyped_extension = has_name({extensions, extension_count}, VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME);
+    const bool native_heap = heap_extension && untyped_extension;
+    if (!desc.allow_descriptor_buffer_fallback)
+    {
+        if (!heap_extension) output.missing_extensions[output.missing_extension_count++] = VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME;
+        if (!untyped_extension) output.missing_extensions[output.missing_extension_count++] = VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME;
+    }
+    else if (!native_heap && !has_name({extensions, extension_count}, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME))
         output.missing_extensions[output.missing_extension_count++] = heap_extension
             ? (untyped_extension ? "VK_EXT_descriptor_buffer" : "VK_KHR_shader_untyped_pointers or VK_EXT_descriptor_buffer")
             : (untyped_extension ? "VK_EXT_descriptor_heap or VK_EXT_descriptor_buffer"
@@ -2393,6 +2421,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         .indirect_mesh_draw = true,
         .storage_push_constant16 = selected.storage_push_constant16,
         .storage_root16 = !selected.descriptor_heap || selected.uniform_buffer16,
+        .descriptor_buffer_fallback = !selected.descriptor_heap,
     };
     if (presentation)
     {
@@ -2451,14 +2480,6 @@ uint64 timeline_completed_value(const TimelineSemaphore* semaphore) noexcept
 {
     assert((semaphore && semaphore->state && semaphore->semaphore) && "timeline_completed_value received an invalid semaphore");
     return query_timeline_value(*semaphore);
-}
-
-void signal_timeline(TimelinePoint point) noexcept
-{
-    assert(point.semaphore);
-    const VkSemaphoreSignalInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
-        .semaphore = point.semaphore->semaphore, .value = point.value};
-    assert_vk(vkSignalSemaphore(point.semaphore->state->device, &signal));
 }
 
 void wait_timeline(TimelinePoint point) noexcept
@@ -3581,8 +3602,9 @@ ByteSpan shader_code(Device* device, const ShaderStage& stage) noexcept
     if (magic == 0x07230203u && device->descriptor_heap) return stage.code;
     const ByteSpan code = detail::shader_package_code(stage.code, !device->descriptor_heap);
     if (!code.size && error_callback)
-        error_callback(magic == 0x07230203u
-            ? "This device requires a NoGraphicsAPI shader package. Build shaders with NoGraphicsAPI_compile_slang or tools/compile_shader.py."
+        error_callback(!device->descriptor_heap && (magic == 0x07230203u || detail::shader_package_code(stage.code, false).size)
+            ? "This device requires descriptor-buffer shaders. Rebuild with NoGraphicsAPI_compile_slang(DESCRIPTOR_BUFFER_FALLBACK) "
+              "or compile_shader.py --descriptor-buffer-fallback."
             : "Invalid NoGraphicsAPI shader package. Rebuild the shader with the matching NoGraphicsAPI tools.", false);
     return code;
 }

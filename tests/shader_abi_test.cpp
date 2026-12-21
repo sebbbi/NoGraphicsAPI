@@ -118,7 +118,7 @@ static bool test_shader_abi(gpu::Device* device)
 
 int main()
 {
-    const gpu::DeviceInit initialized = gpu::create_device();
+    const gpu::DeviceInit initialized = gpu::create_device({.allow_descriptor_buffer_fallback = true});
     if (initialized.error == gpu::Error::unsupported) return 77;
     if (initialized.error != gpu::Error::none) return 1;
     const bool valid = test_shader_abi(initialized.device);

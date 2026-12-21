@@ -24,7 +24,7 @@ conventional feature checked by device creation.
 | Requirement | Contribution to the model |
 |---|---|
 | Vulkan 1.4 and `maintenance5` | Modern pipeline creation, including inline shader code without temporary shader modules. |
-| [`VK_EXT_descriptor_heap`][descriptor-heap] with [`VK_KHR_shader_untyped_pointers`][untyped-pointers], or `VK_EXT_descriptor_buffer` | Native heaps use layout-free pipelines and `vkCmdPushDataEXT`; descriptor buffers use private layouts and an eight-byte root push constant. |
+| [`VK_EXT_descriptor_heap`][descriptor-heap] with [`VK_KHR_shader_untyped_pointers`][untyped-pointers] | Required by default. Optional `VK_EXT_descriptor_buffer` fallback uses private layouts and an eight-byte root push constant. |
 | [`VK_KHR_device_address_commands`][address-commands] (optional) | Index, indirect, and copy commands consume GPU addresses directly. Otherwise addresses resolve to buffers and offsets. |
 | [`VK_KHR_unified_image_layouts`][unified-layouts] (optional) | Optimizes ordinary `GENERAL` image use; the public model is unchanged without it. |
 | [`VK_EXT_mesh_shader`][mesh-shader] | Required task and mesh shader support for direct and indirect workgroup draws. |
@@ -139,8 +139,9 @@ application indices, and retains native image views and samplers until their fin
 Descriptor writes encode into cached CPU storage before copying to write-only GPU mappings on both paths.
 Arbitrary GPU writes or copies of descriptor bytes are not part of this portable contract.
 
-Texture views can select a compatible format only when `TextureDesc::mutable_format` is enabled;
-they can select a mip/layer range and color, depth, or stencil aspect. The default
+`TextureDesc::srgb_views` allows paired sRGB/UNORM sampled and attachment views; select attachment formats with `RenderViewDesc::format`.
+Vulkan supplies the two-format image view list. General compatible reinterpretations require `TextureDesc::mutable_format`.
+Texture views can also select a mip/layer range and color, depth, or stencil aspect. The default
 `TextureAspect::automatic` preserves format-derived selection. Sampler descriptors are encoded
 directly, so there is no public sampler object. Buffers use GPU pointers instead of resource-heap
 entries.
@@ -238,11 +239,22 @@ The backend privately handles the two unavoidable cases:
 Resource-free barriers do not imply automatic synchronization. Applications still issue a barrier
 for actual read/write hazards and use timeline points for reuse of mutable CPU/GPU data.
 
+## Descriptor-buffer opt-in and startup errors
+
+`DeviceDesc::allow_descriptor_buffer_fallback` defaults to false. Device selection rejects GPUs without native heaps before creating a logical device,
+returning `DeviceInit::error = Error::unsupported` if no suitable GPU exists. Register `set_error_callback` on the calling thread before
+`create_device` to receive the GPU name and missing extensions/features; copy the message during the callback and show it in the application's error UI.
+
+Set `allow_descriptor_buffer_fallback = true` and [compile fallback shaders](slang.md#build-and-stage-artifacts) to accept descriptor-buffer devices.
+Native heaps remain preferred on each candidate; `DeviceCaps::descriptor_buffer_fallback` identifies an active fallback.
+All other hardware requirements still apply. A fallback device given heap-only shader data returns a null PSO with a diagnostic identifying
+the required compiler option. A heap-only application should leave fallback disabled so it fails at device creation instead.
+
 ## Pipelines, rendering, and mesh work
 
 Graphics, mesh, and compute PSOs accept `ShaderStage` with a `.shader` shader package in byte-sized `code`,
 and an explicit `entry_point` (default `main`). Vulkan ignores `threadgroup_size`; SPIR-V carries that metadata.
-The [public shader build helper](slang.md#build-and-stage-artifacts) packages both binding variants from one source.
+The [public shader build helper](slang.md#build-and-stage-artifacts) packages native SPIR-V and an optional fallback from one source.
 PSO creation selects the device's variant without runtime compilation or translation. Native heaps retain native SPIR-V;
 descriptor-buffer devices use the separately compiled variant. Raw native-heap SPIR-V remains supported on native heaps.
 Vulkan 1.4 maintenance5 lets pipeline

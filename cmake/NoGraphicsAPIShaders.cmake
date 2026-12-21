@@ -23,7 +23,7 @@ function(NoGraphicsAPI_require_tool_version program argument name minimum patter
 endfunction()
 
 function(NoGraphicsAPI_compile_slang output source entry stage)
-    cmake_parse_arguments(SLANG "" "" "DEPENDS;DEFINES;OPTIONS;INCLUDE_DIRECTORIES" ${ARGN})
+    cmake_parse_arguments(SLANG "DESCRIPTOR_BUFFER_FALLBACK" "" "DEPENDS;DEFINES;OPTIONS;INCLUDE_DIRECTORIES" ${ARGN})
     if(SLANG_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "Unknown NoGraphicsAPI_compile_slang arguments: ${SLANG_UNPARSED_ARGUMENTS}")
     endif()
@@ -80,9 +80,13 @@ function(NoGraphicsAPI_compile_slang output source entry stage)
         find_program(NOGRAPHICSAPI_SPIRV_VAL NAMES spirv-val REQUIRED)
         NoGraphicsAPI_require_tool_version("${NOGRAPHICSAPI_SPIRV_VAL}" --version SPIRV-Tools 2026.3 "SPIRV-Tools v([0-9]+\\.[0-9]+)")
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+        set(variants)
+        if(SLANG_DESCRIPTOR_BUFFER_FALLBACK)
+            list(APPEND variants --descriptor-buffer-fallback)
+        endif()
         add_custom_command(OUTPUT "${output}"
             COMMAND "${Python3_EXECUTABLE}" "${compiler}" "${source}" -o "${output}" --entry "${entry}" --stage "${stage}"
-                --slang "${NOGRAPHICSAPI_SLANGC}" --spirv-val "${NOGRAPHICSAPI_SPIRV_VAL}" --depfile "${output}.d" -- "${options}"
+                --slang "${NOGRAPHICSAPI_SLANGC}" --spirv-val "${NOGRAPHICSAPI_SPIRV_VAL}" --depfile "${output}.d" ${variants} -- "${options}"
             DEPENDS "${source}" ${SLANG_DEPENDS} "${compiler}" "${CMAKE_CURRENT_FUNCTION_LIST_FILE}"
             DEPFILE "${output}.d"
             COMMAND_EXPAND_LISTS VERBATIM

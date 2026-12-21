@@ -207,7 +207,7 @@ int main(int argc, char** argv)
     const bool compute = argc == 1 || strcmp(argv[1], "--compute") == 0;
     const bool copy = argc == 1 || strcmp(argv[1], "--copy") == 0;
     const DeviceInit initialized = create_device({.desired_compute_queue_count = compute ? 32u : 0u,
-                                                 .desired_copy_queue_count = copy ? 32u : 0u, .timestamp_query_count = 2});
+        .desired_copy_queue_count = copy ? 32u : 0u, .timestamp_query_count = 2, .allow_descriptor_buffer_fallback = true});
     if (initialized.error != Error::none)
     {
         fprintf(stderr, "Dedicated queue device creation: %u.\n", uint32(initialized.error));

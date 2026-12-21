@@ -22,18 +22,18 @@ def unpack_shader(data):
     magic, version, native_size, buffer_size = HEADER.unpack_from(data)
     if magic != MAGIC or version != VERSION:
         raise ValueError('Unsupported NoGraphicsAPI shader package')
-    if native_size < 20 or buffer_size < 20 or (native_size | buffer_size) & 3:
+    if native_size < 20 or (buffer_size and buffer_size < 20) or (native_size | buffer_size) & 3:
         raise ValueError('Invalid NoGraphicsAPI shader sizes')
     if HEADER.size + native_size + buffer_size != len(data):
         raise ValueError('Invalid NoGraphicsAPI shader package length')
     native = data[HEADER.size:HEADER.size + native_size]
     fallback = data[HEADER.size + native_size:]
-    if any(struct.unpack_from('<I', code)[0] != SPIRV_MAGIC for code in (native, fallback)):
+    if any(code and struct.unpack_from('<I', code)[0] != SPIRV_MAGIC for code in (native, fallback)):
         raise ValueError('Invalid SPIR-V in NoGraphicsAPI shader package')
     return native, fallback
 
 
-def pack_shader(native, fallback):
+def pack_shader(native, fallback=b''):
     package = HEADER.pack(MAGIC, VERSION, len(native), len(fallback)) + native + fallback
     unpack_shader(package)
     return package
@@ -60,7 +60,7 @@ def publish(data, path):
 
 
 def compile_shader(source, output, entry, stage, *, slang='slangc', spirv_val='spirv-val', spirv_opt='spirv-opt',
-                   options=(), opt_config=None, debug_level=0, depfile=None):
+                   options=(), opt_config=None, debug_level=0, depfile=None, descriptor_buffer_fallback=False):
     source, output = Path(source).resolve(), Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.shader-', dir=output.parent) as directory:
@@ -77,8 +77,10 @@ def compile_shader(source, output, entry, stage, *, slang='slangc', spirv_val='s
             passes = [line.strip() for line in Path(opt_config).read_text(encoding='utf-8').splitlines()
                       if line.startswith('--') and not (debug_level and line.startswith('--strip-'))]
         binaries, dependencies = [], []
-        for name, flags in (('native', ['-capability', 'spvDescriptorHeapEXT']),
-                            ('buffer', ['-DNOGRAPHICSAPI_DESCRIPTOR_BUFFER'])):
+        variants = [('native', ['-capability', 'spvDescriptorHeapEXT'])]
+        if descriptor_buffer_fallback:
+            variants.append(('buffer', ['-DNOGRAPHICSAPI_DESCRIPTOR_BUFFER']))
+        for name, flags in variants:
             binary, dependency = scratch / f'{name}.spv', scratch / f'{name}.d'
             run(command + flags + [f'-g{debug_level}', '-depfile', dependency, '-o', binary])
             if passes:
@@ -106,6 +108,8 @@ def main():
     parser.add_argument('--opt-config')
     parser.add_argument('--debug-level', type=int, choices=(0, 1, 2), default=0)
     parser.add_argument('--depfile')
+    parser.add_argument('--descriptor-buffer-fallback', action='store_true',
+                        help='Also compile fallback shaders for legacy Vulkan GPUs/drivers without native descriptor heaps')
     arguments, options = parser.parse_known_args()
     if options[:1] == ['--']:
         options = options[1:]

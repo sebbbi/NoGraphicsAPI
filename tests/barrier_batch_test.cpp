@@ -8,7 +8,7 @@ int main()
 {
     const Span<byte> code = read_shader(NOGRAPHICSAPI_BARRIER_BATCH_PATH);
     if (!code.data) return 1;
-    const DeviceInit initialized = create_device({.timestamp_query_count = 8});
+    const DeviceInit initialized = create_device({.timestamp_query_count = 8, .allow_descriptor_buffer_fallback = true});
     if (initialized.error != Error::none) { free(code.data); return initialized.error == Error::unsupported ? 77 : 1; }
     Device* device = initialized.device;
     PSO* pso = create_compute_pso(device, {.code = {code.data, code.size}, .entry_point = "computeMain", .threadgroup_size = {.x = 64, .y = 1, .z = 1}});

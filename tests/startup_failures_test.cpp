@@ -349,7 +349,7 @@ void reported(const char* operation, const NativeResources& before, bool bytes =
 void extension_failures(gpu::Device* device) noexcept
 {
     const NativeResources before = live;
-    const char* missing_heap[]{VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME, VK_EXT_MESH_SHADER_EXTENSION_NAME};
+    const char* missing_heap[]{VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME, VK_EXT_MESH_SHADER_EXTENSION_NAME, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
     advertised_device_extensions = missing_heap;
     arm(nullptr);
     gpu::DeviceInit init = gpu::create_device();
@@ -415,6 +415,51 @@ void extension_failures(gpu::Device* device) noexcept
 #endif
 }
 
+void descriptor_fallback_policy(gpu::Device* device) noexcept
+{
+    const NativeResources before = live;
+    force_descriptor_buffer = true;
+    arm(nullptr);
+    gpu::DeviceInit init = gpu::create_device();
+    check(!init.device && init.error == gpu::Error::unsupported, "heap-only startup rejects a GPU without native heaps");
+    check(reports == 1 && !reported_fatal && strstr(diagnostic, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME),
+        "heap-only startup identifies the missing extension for the application's error UI");
+    unchanged(before);
+
+    static VkExtensionProperties extensions[gpu::max_device_extensions]{};
+    uint32 count = 0;
+    if (gpu::enumerate_device_extensions(device->physical_device, {extensions, gpu::max_device_extensions}, count) == gpu::Error::none &&
+        gpu::has_name({extensions, count}, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME))
+    {
+        arm(nullptr);
+        init = gpu::create_device({.allow_descriptor_buffer_fallback = true});
+        check(init.device && init.error == gpu::Error::none && reports == 0, "explicit opt-in permits the descriptor-buffer device");
+        if (init.device)
+        {
+            check(gpu::get_device_caps(init.device).descriptor_buffer_fallback, "capabilities expose the selected fallback");
+            const uint32 heap_only[]{0x5341474e, 1, 20, 0, 0x07230203, 0x00010500, 0, 1, 0};
+            for (uint32 offset : {0u, 4u})
+            {
+                arm(nullptr);
+                gpu::PSO* pso = gpu::create_compute_pso(init.device,
+                    {.code = {reinterpret_cast<const byte*>(heap_only + offset), sizeof(heap_only) - offset * sizeof(uint32)}});
+                check(!pso && reports == 1 && !reported_fatal && strstr(diagnostic, "--descriptor-buffer-fallback"),
+                    "heap-only packages and raw native SPIR-V report a missing fallback before creating a pipeline");
+                if (pso) gpu::destroy_pso(pso);
+            }
+            gpu::wait_idle(init.device);
+            gpu::destroy_device(init.device);
+        }
+    }
+    force_descriptor_buffer = false;
+    unchanged(before);
+    arm(nullptr);
+    init = gpu::create_device({.allow_descriptor_buffer_fallback = true});
+    check(init.device && !gpu::get_device_caps(init.device).descriptor_buffer_fallback, "opt-in continues to prefer native descriptor heaps");
+    if (init.device) { gpu::wait_idle(init.device); gpu::destroy_device(init.device); }
+    unchanged(before);
+}
+
 void descriptor_layout_limits(gpu::Device* device) noexcept
 {
     VkExtensionProperties extensions[gpu::max_device_extensions]{};
@@ -424,7 +469,7 @@ void descriptor_layout_limits(gpu::Device* device) noexcept
     const NativeResources before = live;
     descriptor_layout_limit = 64;
     arm(nullptr);
-    const gpu::DeviceInit init = gpu::create_device();
+    const gpu::DeviceInit init = gpu::create_device({.allow_descriptor_buffer_fallback = true});
     check(init.device && init.error == gpu::Error::none && reports == 0,
         "descriptor buffers initialize when the layout limit is lower than the physical descriptor limits");
     if (init.device)
@@ -697,13 +742,14 @@ void optional_capabilities(gpu::Device* device) noexcept
         force_descriptor_buffer = mode >= 2;
         hide_optional_features = (mode & 1u) != 0;
         arm(nullptr);
-        const gpu::DeviceInit init = gpu::create_device();
+        const gpu::DeviceInit init = gpu::create_device({.allow_descriptor_buffer_fallback = force_descriptor_buffer});
         check(init.device && init.error == gpu::Error::none && reports == 0,
             "devices initialize with optional 16-bit, compression and legacy formatless features present or hidden");
         if (init.device)
         {
             check(!force_descriptor_buffer || !init.device->descriptor_heap, "the compatibility regression exercises descriptor buffers");
             const gpu::DeviceCaps& caps = gpu::get_device_caps(init.device);
+            check(caps.descriptor_buffer_fallback == !init.device->descriptor_heap, "capabilities identify the active descriptor backend");
             VkPhysicalDeviceVulkan11Features reported{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
             VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &reported};
             vkGetPhysicalDeviceFeatures2(init.device->physical_device, &features);
@@ -776,6 +822,7 @@ int main()
     if (!init.device) return 1;
     gpu::Device* device = init.device;
     extension_failures(device);
+    descriptor_fallback_policy(device);
     capability_failures();
     optional_capabilities(device);
     descriptor_layout_limits(device);

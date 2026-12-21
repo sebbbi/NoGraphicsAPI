@@ -1,4 +1,4 @@
-"""Exercise the public compiler with real Slang, including a failed second variant."""
+"""Exercise heap-only and fallback compilation, including a failed second variant."""
 
 from pathlib import Path
 import subprocess
@@ -22,22 +22,30 @@ def main():
                    '--entry', 'computeMain', '--stage', 'compute', '--slang', slang, '--spirv-val', validator,
                    '--depfile', str(dependency), '--', '-I' + str(repository / 'include'), '-I' + str(repository / 'utility/include')]
         subprocess.run(command, check=True)
+        heap_package = output.read_bytes()
+        native_only, absent = unpack_shader(heap_package)
+        assert native_only and not absent, 'The default must compile only the native heap shader'
+        fallback_command = command.copy()
+        fallback_command.insert(fallback_command.index('--'), '--descriptor-buffer-fallback')
+        subprocess.run(fallback_command, check=True)
         package = output.read_bytes()
         native, buffer = unpack_shader(package)
-        assert native != buffer, 'The package must contain the two distinct binding ABIs'
+        assert native == native_only and buffer and native != buffer, 'The fallback must not change the native shader'
         assert 'root_data_shared.h' in dependency.read_text(), 'Shared includes must participate in incremental builds'
         for name, code in (('native', native), ('buffer', buffer)):
             binary = root / (name + '.spv')
             binary.write_bytes(code)
             subprocess.run([validator, '--target-env', 'vulkan1.4', '--scalar-block-layout', str(binary)], check=True)
-        subprocess.run(command, check=True)
+        subprocess.run(fallback_command, check=True)
         assert output.read_bytes() == package, 'Identical inputs produce identical packages'
         timestamp = output.stat().st_mtime_ns
         source.write_text(source.read_text() + '\n#ifdef NOGRAPHICSAPI_DESCRIPTOR_BUFFER\n#error Failed second variant\n#endif\n')
-        failed = subprocess.run(command, capture_output=True, text=True)
+        failed = subprocess.run(fallback_command, capture_output=True, text=True)
         assert failed.returncode and 'Failed second variant' in failed.stderr, failed.stdout + failed.stderr
         assert output.read_bytes() == package and output.stat().st_mtime_ns == timestamp, 'A failed variant must not replace the package'
-        print('Public shader compiler: validated both variants, tracked includes, stable output, atomic failure')
+        subprocess.run(command, check=True)
+        assert output.read_bytes() == heap_package, 'Heap-only compilation must never invoke the disabled fallback'
+        print('Public shader compiler: heap-only default, optional validated fallback, tracked includes, stable output, atomic failure')
 
 
 if __name__ == '__main__':

@@ -9,7 +9,7 @@ static_assert(sizeof(RootStorage16) == 16 && offsetof(RootStorage16, a) == 8 && 
 
 int main()
 {
-    const DeviceInit init = create_device();
+    const DeviceInit init = create_device({.allow_descriptor_buffer_fallback = true});
     if (init.error != Error::none) return init.error == Error::unsupported ? 77 : 1;
     Device* device = init.device;
     if (!get_device_caps(device).storage_root16)

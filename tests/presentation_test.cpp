@@ -62,6 +62,7 @@ int main(int argc, char** argv)
         .desired_queue_count = 2,
         .desired_compute_queue_count = queue_families ? 1u : 0u,
         .desired_copy_queue_count = queue_families ? 1u : 0u,
+        .allow_descriptor_buffer_fallback = true,
     });
     if (device_init.error != gpu::Error::none)
     {

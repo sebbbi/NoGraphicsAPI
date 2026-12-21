@@ -64,7 +64,7 @@ bool check_retirement(gpu::Device* device, bool shared_timeline, bool poll) noex
 
 int main()
 {
-    const gpu::DeviceInit initialized = gpu::create_device({.desired_queue_count = 3, .timestamp_query_count = 0});
+    const gpu::DeviceInit initialized = gpu::create_device({.desired_queue_count = 3, .timestamp_query_count = 0, .allow_descriptor_buffer_fallback = true});
     if (initialized.error == gpu::Error::unsupported) return 77;
     if (initialized.error != gpu::Error::none) return 1;
     if (gpu::get_device_caps(initialized.device).queue_count < 3)

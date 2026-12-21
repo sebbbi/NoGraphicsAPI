@@ -18,6 +18,13 @@ int main()
     const gpu::ByteSpan buffer = gpu::detail::shader_package_code(package, true);
     check(native.data == package.data + 16 && native.size == 20, "native payload is a borrowed span");
     check(buffer.data == package.data + 36 && buffer.size == 24, "buffer payload is a borrowed span");
+    words[3] = 0;
+    const gpu::ByteSpan heap_only{package.data, 36};
+    check(gpu::detail::shader_package_code(heap_only, false).size == 20, "heap-only package contains a native shader");
+    check(!gpu::detail::shader_package_code(heap_only, true).size, "heap-only package cannot be used by the fallback backend");
+    for (uint32 size = 0; size < heap_only.size; ++size)
+        check(!gpu::detail::shader_package_code({heap_only.data, size}, false).size, "truncated heap-only package is rejected");
+    memcpy(words, original, sizeof(words));
     for (uint32 size = 0; size < sizeof(words); ++size)
         check(!gpu::detail::shader_package_code({package.data, size}, false).size, "truncated packages are rejected");
     check(!gpu::detail::shader_package_code({nullptr, sizeof(words)}, false).size, "null input is rejected");

@@ -277,7 +277,7 @@ bool render_iteration(Fixture& fixture, uint32 iteration) noexcept
 
 int main()
 {
-    const gpu::DeviceInit initialized = gpu::create_device({.timestamp_query_count = segment_count * 2});
+    const gpu::DeviceInit initialized = gpu::create_device({.timestamp_query_count = segment_count * 2, .allow_descriptor_buffer_fallback = true});
     if (initialized.error == gpu::Error::unsupported) return 77;
     if (initialized.error != gpu::Error::none) return 1;
     Fixture fixture{.device = initialized.device};
