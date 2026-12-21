@@ -383,7 +383,8 @@ int main(int argc, char** argv)
     const bool queue_families = argc == 2 && strcmp(argv[1], "--queue-families") == 0;
     const bool multiple_queues = queue_families || (argc == 2 && strcmp(argv[1], "--multiple-queues") == 0);
     const gpu::DeviceInit device_init = gpu::create_device({.desired_queue_count = queue_families ? 1u : 32u,
-        .desired_compute_queue_count = queue_families ? 1u : 0u, .desired_copy_queue_count = queue_families ? 1u : 0u});
+        .desired_compute_queue_count = queue_families ? 1u : 0u, .desired_copy_queue_count = queue_families ? 1u : 0u,
+        .allow_descriptor_buffer_fallback = true});
     if (device_init.error == gpu::Error::unsupported)
         return 77;
     if (device_init.error != gpu::Error::none)

@@ -246,7 +246,7 @@ bool test_timestamp_readback(gpu::Device* device, gpu::TimelineSemaphore* timeli
 
 bool test_timestamp_capacity(uint32 count) noexcept
 {
-    const gpu::DeviceInit initialized = gpu::create_device({.timestamp_query_count = count});
+    const gpu::DeviceInit initialized = gpu::create_device({.timestamp_query_count = count, .allow_descriptor_buffer_fallback = true});
     if (initialized.error != gpu::Error::none) return false;
     gpu::Device* device = initialized.device;
     const bool enabled = gpu::get_device_caps(device).timestamp_period_ns != 0;
@@ -284,7 +284,7 @@ bool test_timestamp_capacity(uint32 count) noexcept
 
 bool test_without_timestamps(uint32 query_count = 0) noexcept
 {
-    const gpu::DeviceInit initialized = gpu::create_device({.timestamp_query_count = query_count});
+    const gpu::DeviceInit initialized = gpu::create_device({.timestamp_query_count = query_count, .allow_descriptor_buffer_fallback = true});
     if (initialized.error != gpu::Error::none) return false;
     gpu::Device* device = initialized.device;
     gpu::TimelineSemaphore* timeline = gpu::create_timeline_semaphore(device);
@@ -566,7 +566,7 @@ int main(int argc, char** argv)
     if (argc == 2 && strcmp(argv[1], "--timestamps-unavailable") == 0)
         return test_without_timestamps(256) ? 0 : 1;
 
-    const gpu::DeviceInit device_init = gpu::create_device();
+    const gpu::DeviceInit device_init = gpu::create_device({.allow_descriptor_buffer_fallback = true});
     if (device_init.error == gpu::Error::unsupported)
         return skipped;
     if (device_init.error != gpu::Error::none)

@@ -2,6 +2,8 @@
 #include "BufferAddressMap.hpp"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <TargetConditionals.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
@@ -22,6 +24,9 @@ namespace
 thread_local ErrorCallback error_callback = nullptr;
 
 constexpr MTLRenderStages render_stages = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
+constexpr MTLStages compute_stages = MTLStageDispatch | MTLStageBlit;
+constexpr MTLStages barrier_destinations[] = {MTLStageVertex, MTLStageFragment, MTLStageTile, MTLStageObject,
+                                            MTLStageMesh, MTLStageDispatch, MTLStageBlit, MTLStageAccelerationStructure};
 
 uint64 align_up(uint64 value, uint64 alignment) { return (value + alignment - 1) / alignment * alignment; }
 bool has_usage(TextureUsage usage, TextureUsage bit) { return (static_cast<uint32>(usage) & static_cast<uint32>(bit)) != 0; }
@@ -35,6 +40,7 @@ MTLStages barrier_stages(Stage stages, bool source)
     MTLStages result = 0;
     // Preserve Vulkan's logical execution scopes without joining its alternative graphics/compute branches.
     if (mask & static_cast<uint64>(Stage::indirect)) result |= geometry | MTLStageDispatch | (source ? 0 : raster);
+    if (mask & static_cast<uint64>(Stage::dispatch_indirect)) result |= MTLStageDispatch;
     if (mask & static_cast<uint64>(Stage::index_input | Stage::vertex)) result |= MTLStageVertex | (source ? 0 : raster);
     if (mask & static_cast<uint64>(Stage::task)) result |= MTLStageObject | (source ? 0 : MTLStageMesh | raster);
     if (mask & static_cast<uint64>(Stage::mesh)) result |= MTLStageMesh | (source ? MTLStageObject : raster);
@@ -238,6 +244,12 @@ struct NativeCommandBuffer
     NativeCommandBuffer* next = nullptr;
 };
 
+struct PendingBarriers
+{
+    MTLStages execution[8]{};
+    MTLStages memory[8]{};
+};
+
 struct CommandBuffer
 {
     Device* device = nullptr;
@@ -250,6 +262,11 @@ struct CommandBuffer
     id<MTL4ArgumentTable> arguments = nil;
     id<MTL4ComputeCommandEncoder> compute = nil;
     id<MTL4RenderCommandEncoder> render = nil;
+    PendingBarriers barriers{};
+    PendingBarriers compute_publications{};
+    MTLStages compute_waits[2]{};
+    MTLStages compute_visibility[2]{};
+    bool barriers_pending = false;
     MTL4RenderPassDescriptor* pass = nil;
     TimestampSlot* timestamps = nullptr;
     uint32 timestamp_count = 0;
@@ -305,7 +322,11 @@ struct Device
     id<MTL4Compiler> compiler = nil;
     id<MTLResidencySet> residency = nil;
     id<MTLCommandQueue> presentation_queue = nil;
+    id<MTLEvent> presentation_ready = nil;
+    id<MTLEvent> presentation_done = nil;
     CAMetalLayer* layer = nil;
+    bool display_sync = true;
+    double present_interval = 0.0;
     id<CAMetalDrawable> drawable = nil;
     CommandBuffer* acquired = nullptr;
     RenderView drawable_view = {};
@@ -464,10 +485,40 @@ CommandBuffer* create_context(CommandPool* pool)
 
 id<MTLDepthStencilState> depth_state(CommandPool* pool, const DepthStencilState& state);
 
+void accumulate_barrier(PendingBarriers& barriers, MTLStages source, MTLStages destination, MTL4VisibilityOptions visibility)
+{
+    for (uint32 i = 0; i < 8; ++i)
+    {
+        if (!(destination & barrier_destinations[i])) continue;
+        if (visibility)
+        {
+            barriers.memory[i] |= source;
+            barriers.execution[i] &= ~source;
+        }
+        else barriers.execution[i] |= source & ~barriers.memory[i];
+    }
+}
+
 void end_compute(CommandBuffer* commands)
 {
     if (commands->compute)
     {
+        // Keep intra-pass dependencies at their original positions; merge queue publications at the encoder boundary.
+        for (uint32 memory = 0; memory < 2; ++memory)
+        {
+            MTLStages* sources = memory ? commands->compute_publications.memory : commands->compute_publications.execution;
+            for (uint32 i = 0; i < 8; ++i)
+            {
+                const MTLStages source = sources[i];
+                if (!source) continue;
+                MTLStages destination = barrier_destinations[i];
+                for (uint32 j = i + 1; j < 8; ++j)
+                    if (sources[j] == source) { destination |= barrier_destinations[j]; sources[j] = 0; }
+                [commands->compute barrierAfterStages:source beforeQueueStages:destination
+                    visibilityOptions:memory ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone];
+            }
+        }
+        commands->compute_publications = {};
         [commands->compute endEncoding];
         [commands->compute release];
         commands->compute = nil;
@@ -489,12 +540,55 @@ id<MTL4CommandBuffer> native_commands(CommandBuffer* commands)
     return commands->commands;
 }
 
+void compute_queue_wait(CommandBuffer* commands, MTLStages source, MTLStages destination, MTL4VisibilityOptions visibility)
+{
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        const MTLStages stage = i ? MTLStageBlit : MTLStageDispatch;
+        if (!(destination & stage)) continue;
+        const MTLStages missing = source & ~(visibility ? commands->compute_visibility[i] : commands->compute_waits[i]);
+        if (missing) [commands->compute barrierAfterQueueStages:missing beforeStages:stage visibilityOptions:visibility];
+        commands->compute_waits[i] |= source;
+        if (visibility) commands->compute_visibility[i] |= source;
+    }
+}
+
+void flush_barriers(CommandBuffer* commands, id<MTL4CommandEncoder> encoder)
+{
+    if (!commands->barriers_pending) return;
+    for (uint32 i = 0; i < 8; ++i)
+    {
+        for (uint32 memory = 0; memory < 2; ++memory)
+        {
+            const MTLStages source = memory ? commands->barriers.memory[i] : commands->barriers.execution[i];
+            if (!source) continue;
+            const MTLStages destination = barrier_destinations[i];
+            const MTL4VisibilityOptions visibility = memory ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone;
+            if (commands->compute)
+            {
+                compute_queue_wait(commands, source, destination, visibility);
+                accumulate_barrier(commands->compute_publications, source, destination, visibility);
+            }
+            else
+            {
+                [encoder barrierAfterQueueStages:source beforeStages:destination visibilityOptions:visibility];
+                [encoder barrierAfterStages:source beforeQueueStages:destination visibilityOptions:visibility];
+            }
+        }
+    }
+    commands->barriers = {};
+    commands->barriers_pending = false;
+}
+
 id<MTL4ComputeCommandEncoder> compute_encoder(CommandBuffer* commands)
 {
     assert(commands->recording && !commands->render);
     if (!commands->compute)
     {
         commands->compute = [[native_commands(commands) computeCommandEncoder] retain];
+        memset(commands->compute_waits, 0, sizeof(commands->compute_waits));
+        memset(commands->compute_visibility, 0, sizeof(commands->compute_visibility));
+        flush_barriers(commands, commands->compute);
         [commands->compute setArgumentTable:commands->arguments];
         if (commands->pso && commands->pso->compute) [commands->compute setComputePipelineState:commands->pso->compute];
     }
@@ -505,11 +599,36 @@ id<MTLBuffer> resolve_buffer(Device* device, GpuRange range, uint64* offset)
 {
     return reinterpret_cast<id<MTLBuffer>>(device->buffer_map.resolve(range, offset));
 }
+
+bool presentation_format_supported(Format format, ColorSpace color_space)
+{
+    if (color_space == ColorSpace::extended_srgb_linear) return format == Format::rgba16_float;
+    return color_space == ColorSpace::srgb && (format == Format::bgra8_unorm || format == Format::bgra8_srgb);
+}
+
+void configure_presentation(CAMetalLayer* layer, Format format, ColorSpace color_space)
+{
+    const bool edr = color_space == ColorSpace::extended_srgb_linear;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(edr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
+    // Rendering threads need not have a run loop to commit implicit layer transactions.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.pixelFormat = pixel_format(format);
+    layer.colorspace = space;
+    CGColorSpaceRelease(space);
+    layer.EDRMetadata = nil;
+    layer.wantsExtendedDynamicRangeContent = edr;
+    [CATransaction commit];
+}
 }
 
 DeviceInit create_device(const DeviceDesc& desc) noexcept
 {
-    if (desc.swapchain_color_space != ColorSpace::srgb)
+#if !TARGET_OS_OSX
+    if (desc.window && !desc.vsync) return {.error = Error::unsupported};
+#endif
+    const Format swapchain_format = desc.swapchain_format == Format::undefined ? Format::bgra8_unorm : desc.swapchain_format;
+    if (!presentation_format_supported(swapchain_format, desc.swapchain_color_space))
     {
         report_error("unsupported swapchain color space", nil);
         return {.error = Error::unsupported};
@@ -593,28 +712,38 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             .texture_compression_astc = true,
             .storage_input_output16 = true,
             .indirect_mesh_draw = [device->metal supportsFamily:MTLGPUFamilyApple9],
+            .storage_push_constant16 = false,
+            .storage_root16 = true,
         };
         if (desc.window)
         {
             device->layer = [(CAMetalLayer*)desc.window retain];
+            device->display_sync = desc.vsync;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
             device->layer.device = device->metal;
-            device->layer.pixelFormat = pixel_format(desc.swapchain_format == Format::undefined ? Format::bgra8_unorm : desc.swapchain_format);
+            configure_presentation(device->layer, swapchain_format, desc.swapchain_color_space);
             device->layer.maximumDrawableCount = desc.desired_swapchain_image_count < 3 ? 2 : 3;
             [device->queues[0].queue addResidencySet:device->layer.residencySet];
             device->layer.framebufferOnly = YES;
 #if TARGET_OS_OSX
+            device->layer.displaySyncEnabled = desc.vsync;
             if (desc.steam_overlay_compatibility)
             {
                 device->layer.framebufferOnly = NO;
                 device->presentation_queue = [device->metal newCommandQueue];
-                if (!device->presentation_queue)
+                device->presentation_ready = [device->metal newEvent];
+                device->presentation_done = [device->metal newEvent];
+                if (!device->presentation_queue || !device->presentation_ready || !device->presentation_done)
                 {
+                    [CATransaction commit];
                     report_error("presentation queue", nil);
                     destroy_device(device);
                     return {.error = Error::driver_error};
                 }
             }
 #endif
+            [CATransaction commit];
         }
         return {.device = device};
     }
@@ -629,6 +758,8 @@ void destroy_device(Device* device) noexcept
         if (device->layer) [device->queues[0].queue removeResidencySet:device->layer.residencySet];
         [device->drawable release];
         [device->presentation_queue release];
+        [device->presentation_ready release];
+        [device->presentation_done release];
         [device->layer release];
         for (uint32 i = 0; i < device->caps.queue_count; ++i)
         {
@@ -683,15 +814,31 @@ Error set_swapchain_format(Device* device, Format format, ColorSpace color_space
     assert(device && !device->drawable && !device->acquired);
     @autoreleasepool
     {
-        if (!device->layer || color_space != ColorSpace::srgb)
-            return Error::unsupported;
-        if (device->layer.pixelFormat == pixel_format(format))
-            return Error::none;
-        if (format != Format::bgra8_unorm && format != Format::bgra8_srgb)
-            return Error::unsupported;
-        device->layer.pixelFormat = pixel_format(format);
+        if (!device->layer || !presentation_format_supported(format, color_space)) return Error::unsupported;
+        if (device->layer.pixelFormat == pixel_format(format)
+            && bool(device->layer.wantsExtendedDynamicRangeContent) == (color_space == ColorSpace::extended_srgb_linear)) return Error::none;
+        configure_presentation(device->layer, format, color_space);
         return Error::none;
     }
+}
+
+Error set_swapchain_vsync(Device* device, bool enabled) noexcept
+{
+    assert(device && !device->drawable && !device->acquired);
+    if (!device->layer) return Error::unsupported;
+#if TARGET_OS_OSX
+    device->layer.displaySyncEnabled = enabled;
+    device->display_sync = enabled;
+    return Error::none;
+#else
+    return enabled ? Error::none : Error::unsupported;
+#endif
+}
+
+bool set_present_interval(Device* device, uint64 nanoseconds) noexcept
+{
+    device->present_interval = double(nanoseconds) * 1.0e-9;
+    return device->layer && device->display_sync;
 }
 
 uint32x2 get_drawable_extent(Device* device) noexcept
@@ -885,7 +1032,10 @@ RenderView* create_render_view(Texture* texture, const RenderViewDesc& desc) noe
 {
     @autoreleasepool
     {
-        return new RenderView{.texture = [texture->texture retain], .mip = desc.mip_level, .slice = desc.slice};
+        id<MTLTexture> view = desc.format == Format::undefined || desc.format == texture->desc.format
+            ? [texture->texture retain] : [texture->texture newTextureViewWithPixelFormat:pixel_format(desc.format)];
+        if (!view) return nullptr;
+        return new RenderView{.texture = view, .mip = desc.mip_level, .slice = desc.slice};
     }
 }
 
@@ -1275,6 +1425,9 @@ CommandBuffer* begin_commands(CommandPool* pool) noexcept
         [context->arguments setAddress:0 atIndex:1];
         [context->arguments setAddress:0 atIndex:2];
         context->timestamp_count = 0;
+        context->barriers = {};
+        context->compute_publications = {};
+        context->barriers_pending = false;
         context->pso = nullptr;
         context->recording = true;
         context->render_continuation = false;
@@ -1287,6 +1440,8 @@ void end_commands(CommandBuffer* commands) noexcept
     @autoreleasepool
     {
         assert(commands->recording && !commands->render);
+        // A command buffer containing only a barrier still has to publish its queue dependency.
+        if (commands->barriers_pending) compute_encoder(commands);
         end_compute(commands);
         [commands->commands endCommandBuffer];
         commands->recording = false;
@@ -1360,18 +1515,28 @@ void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
         assert(found);
         [device->queues[0].queue waitForDrawable:device->drawable];
         submit(device, desc, 0);
+        const bool timed = device->display_sync && device->present_interval > 0.0;
         if (device->presentation_queue)
         {
-            // Steam's macOS overlay hooks command-buffer presentation, including frames rendered with Metal 4.
+            // Shared-event waits defer scheduling and therefore presentDrawable's registration until rendering completes.
+            [device->queues[0].queue signalEvent:device->presentation_ready value:device->queues[0].submitted_value];
             id<MTLCommandBuffer> presentation = [device->presentation_queue commandBuffer];
-            [presentation encodeWaitForEvent:device->queues[0].completion value:device->queues[0].submitted_value];
-            [presentation presentDrawable:device->drawable];
+            [presentation encodeWaitForEvent:device->presentation_ready value:device->queues[0].submitted_value];
+            if (timed) [presentation presentDrawable:device->drawable afterMinimumDuration:device->present_interval];
+            else [presentation presentDrawable:device->drawable];
+            // Steam can append drawable writes during commit. A following buffer signals completion after all hook-injected work.
+            id<MTLCommandBuffer> completion = [device->presentation_queue commandBuffer];
+            [completion encodeSignalEvent:device->presentation_done value:device->queues[0].submitted_value];
+            [device->queues[0].queue waitForEvent:device->presentation_done value:device->queues[0].submitted_value];
+            [device->queues[0].queue signalDrawable:device->drawable];
             [presentation commit];
+            [completion commit];
         }
         else
         {
             [device->queues[0].queue signalDrawable:device->drawable];
-            [device->drawable present];
+            if (timed) [device->drawable presentAfterMinimumDuration:device->present_interval];
+            else [device->drawable present];
         }
         [device->drawable release];
         device->acquired->acquired = false;
@@ -1492,8 +1657,19 @@ void barrier(CommandBuffer* commands, Stage before, Access before_access, Stage 
         if (!source || !destination) return;
         const uint64 writes = static_cast<uint64>(Access::transfer_write | Access::shader_write | Access::color_write | Access::depth_stencil_write);
         const MTL4VisibilityOptions visibility = (static_cast<uint64>(before_access) & writes) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone;
-        [compute_encoder(commands) barrierAfterStages:source beforeQueueStages:destination visibilityOptions:visibility];
-        end_compute(commands);
+        if (commands->compute)
+        {
+            accumulate_barrier(commands->compute_publications, source, destination, visibility);
+            compute_queue_wait(commands, source, destination, visibility);
+            if ((source & compute_stages) && (destination & compute_stages))
+                [commands->compute barrierAfterEncoderStages:source & compute_stages beforeEncoderStages:destination & compute_stages
+                                           visibilityOptions:visibility];
+        }
+        else
+        {
+            accumulate_barrier(commands->barriers, source, destination, visibility);
+            commands->barriers_pending = true;
+        }
     }
 }
 
@@ -1654,6 +1830,7 @@ void begin_render_pass(CommandBuffer* commands, const RenderingDesc& desc, Rende
                                           MTL4RenderEncoderOptionSuspending : MTL4RenderEncoderOptionNone;
         if ((static_cast<uint32>(flags) & static_cast<uint32>(RenderingFlags::resuming)) != 0) options |= MTL4RenderEncoderOptionResuming;
         commands->render = [[native_commands(commands) renderCommandEncoderWithDescriptor:commands->pass options:options] retain];
+        flush_barriers(commands, commands->render);
         [commands->render setArgumentTable:commands->arguments atStages:render_stages];
         [commands->render setFrontFacingWinding:MTLWindingCounterClockwise];
         [commands->render setViewport:MTLViewport{0, double(height ? height : 1), double(width ? width : 1), -double(height ? height : 1), 0, 1}];
@@ -1727,7 +1904,6 @@ void bind_pso(CommandBuffer* commands, const PSO* pso) noexcept
         {
             assert(!commands->render);
             if (commands->compute) [commands->compute setComputePipelineState:pso->compute];
-            else compute_encoder(commands);
         }
         else
         {

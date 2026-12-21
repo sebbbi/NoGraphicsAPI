@@ -1,5 +1,17 @@
-include(${PROJECT_SOURCE_DIR}/examples/NoGraphicsAPI_slang.cmake)
 find_package(Threads REQUIRED)
+
+if(TARGET NoGraphicsAPI_linux_window)
+    add_executable(test_presentation presentation_linux_test.cpp)
+    NoGraphicsAPI_disable_exceptions(test_presentation)
+    target_link_libraries(test_presentation PRIVATE NoGraphicsAPI_linux_window)
+    add_test(NAME test_presentation COMMAND test_presentation)
+    set_tests_properties(test_presentation PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+endif()
+
+add_executable(test_shader_package shader_package_test.cpp)
+NoGraphicsAPI_disable_exceptions(test_shader_package)
+target_link_libraries(test_shader_package PRIVATE NoGraphicsAPI::NoGraphicsAPI)
+add_test(NAME test_shader_package COMMAND test_shader_package)
 
 add_executable(test_shader_types shader_types_test.cpp)
 NoGraphicsAPI_disable_exceptions(test_shader_types)
@@ -29,7 +41,7 @@ NoGraphicsAPI_disable_exceptions(test_upload_queue)
 target_link_libraries(test_upload_queue PRIVATE NoGraphicsAPIUtility::uploads)
 set(upload_queue_shader ${CMAKE_CURRENT_SOURCE_DIR}/shaders/upload_queue.slang)
 set(upload_queue_spv ${CMAKE_CURRENT_BINARY_DIR}/shaders/upload_queue.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
-NoGraphicsAPI_compile_slang(${upload_queue_spv} ${upload_queue_shader} computeMain compute
+NoGraphicsAPI_compile_slang(${upload_queue_spv} ${upload_queue_shader} computeMain compute DESCRIPTOR_BUFFER_FALLBACK
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/upload_queue_shared.h)
 target_sources(test_upload_queue PRIVATE ${upload_queue_spv})
 target_compile_definitions(test_upload_queue PRIVATE NOGRAPHICSAPI_UPLOAD_QUEUE_SPV_PATH="${upload_queue_spv}")
@@ -54,6 +66,16 @@ add_executable(test_api api_test.cpp)
 NoGraphicsAPI_disable_exceptions(test_api)
 target_link_libraries(test_api PRIVATE NoGraphicsAPI::NoGraphicsAPI)
 add_test(NAME test_api COMMAND test_api)
+
+set(barrier_batch_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/barrier_batch.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
+NoGraphicsAPI_compile_slang(${barrier_batch_code} ${CMAKE_CURRENT_SOURCE_DIR}/barrier_batch.slang computeMain compute DESCRIPTOR_BUFFER_FALLBACK
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/barrier_batch_shared.h)
+add_executable(test_barrier_batch barrier_batch_test.cpp ${barrier_batch_code})
+NoGraphicsAPI_disable_exceptions(test_barrier_batch)
+target_link_libraries(test_barrier_batch PRIVATE NoGraphicsAPI::NoGraphicsAPI NoGraphicsAPIUtility::types)
+target_compile_definitions(test_barrier_batch PRIVATE NOGRAPHICSAPI_BARRIER_BATCH_PATH="${barrier_batch_code}")
+add_test(NAME test_barrier_batch COMMAND test_barrier_batch)
+set_tests_properties(test_barrier_batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 
 add_executable(test_command_context command_context_test.cpp)
 NoGraphicsAPI_disable_exceptions(test_command_context)
@@ -103,7 +125,7 @@ set_tests_properties(test_command_context test_placed_texture test_multithreadin
     SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 
 set(queue_family_spv ${CMAKE_CURRENT_BINARY_DIR}/shaders/queue_family.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
-NoGraphicsAPI_compile_slang(${queue_family_spv} ${CMAKE_CURRENT_SOURCE_DIR}/queue_family.slang computeMain compute
+NoGraphicsAPI_compile_slang(${queue_family_spv} ${CMAKE_CURRENT_SOURCE_DIR}/queue_family.slang computeMain compute DESCRIPTOR_BUFFER_FALLBACK
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/queue_family_shared.h)
 add_executable(test_queue_families queue_family_test.cpp ${queue_family_spv})
 NoGraphicsAPI_disable_exceptions(test_queue_families)
@@ -117,8 +139,8 @@ set_tests_properties(test_queue_families test_compute_queue test_copy_queue PROP
 
 set(continuation_vertex_spv ${CMAKE_CURRENT_BINARY_DIR}/shaders/render_continuation.vert.${NOGRAPHICSAPI_SHADER_EXTENSION})
 set(continuation_fragment_spv ${CMAKE_CURRENT_BINARY_DIR}/shaders/render_continuation.frag.${NOGRAPHICSAPI_SHADER_EXTENSION})
-NoGraphicsAPI_compile_slang(${continuation_vertex_spv} ${CMAKE_CURRENT_SOURCE_DIR}/render_continuation.slang vertexMain vertex)
-NoGraphicsAPI_compile_slang(${continuation_fragment_spv} ${CMAKE_CURRENT_SOURCE_DIR}/render_continuation.slang fragmentMain fragment)
+NoGraphicsAPI_compile_slang(${continuation_vertex_spv} ${CMAKE_CURRENT_SOURCE_DIR}/render_continuation.slang vertexMain vertex DESCRIPTOR_BUFFER_FALLBACK)
+NoGraphicsAPI_compile_slang(${continuation_fragment_spv} ${CMAKE_CURRENT_SOURCE_DIR}/render_continuation.slang fragmentMain fragment DESCRIPTOR_BUFFER_FALLBACK)
 add_executable(test_render_continuation render_continuation_test.cpp ${continuation_vertex_spv} ${continuation_fragment_spv})
 NoGraphicsAPI_disable_exceptions(test_render_continuation)
 target_link_libraries(test_render_continuation PRIVATE NoGraphicsAPI::NoGraphicsAPI Threads::Threads)
@@ -140,14 +162,20 @@ set_tests_properties(test_command_addresses PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 
 if(WIN32)
-    add_executable(test_presentation presentation_test.cpp)
+    add_executable(test_presentation presentation_test.cpp ${continuation_vertex_spv} ${continuation_fragment_spv})
     NoGraphicsAPI_disable_exceptions(test_presentation)
     target_link_libraries(test_presentation PRIVATE NoGraphicsAPI::NoGraphicsAPI)
+    target_compile_definitions(test_presentation PRIVATE
+        NOGRAPHICSAPI_CONTINUATION_VERTEX_SPV="${continuation_vertex_spv}"
+        NOGRAPHICSAPI_CONTINUATION_FRAGMENT_SPV="${continuation_fragment_spv}")
     add_test(NAME test_presentation COMMAND test_presentation)
     add_test(NAME test_presentation_scrgb COMMAND test_presentation --scrgb)
     add_test(NAME test_presentation_color_space_switch COMMAND test_presentation --switch-color-space)
     add_test(NAME test_presentation_queue_families COMMAND test_presentation --queue-families)
-    set_tests_properties(test_presentation test_presentation_scrgb test_presentation_color_space_switch test_presentation_queue_families PROPERTIES
+    add_test(NAME test_presentation_vsync COMMAND test_presentation --switch-vsync)
+    add_test(NAME test_presentation_interval COMMAND test_presentation --present-interval)
+    set_tests_properties(test_presentation test_presentation_scrgb test_presentation_color_space_switch test_presentation_queue_families
+        test_presentation_vsync test_presentation_interval PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "NoGraphicsAPI validation:")
 endif()
 
@@ -163,6 +191,13 @@ NoGraphicsAPI_disable_exceptions(test_texture_alias)
 target_link_libraries(test_texture_alias PRIVATE NoGraphicsAPI::NoGraphicsAPI)
 add_test(NAME test_texture_alias COMMAND test_texture_alias)
 set_tests_properties(test_texture_alias PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+
+add_executable(test_texture_views texture_views_test.cpp)
+NoGraphicsAPI_disable_exceptions(test_texture_views)
+target_link_libraries(test_texture_views PRIVATE NoGraphicsAPI::NoGraphicsAPI)
+add_test(NAME test_texture_views COMMAND test_texture_views)
+set_tests_properties(test_texture_views PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 
 if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -216,6 +251,15 @@ if(APPLE)
     set_tests_properties(test_metal_barriers test_metal_barriers_timestamps PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 
+    add_executable(test_metal_encoder_batching metal_encoder_batching_test.mm ${metal_barrier_compute})
+    NoGraphicsAPI_disable_exceptions(test_metal_encoder_batching)
+    target_link_libraries(test_metal_encoder_batching PRIVATE NoGraphicsAPI::NoGraphicsAPI)
+    target_compile_definitions(test_metal_encoder_batching PRIVATE NOGRAPHICSAPI_METAL_BARRIER_COMPUTE="${metal_barrier_compute}")
+    add_test(NAME test_metal_encoder_batching COMMAND test_metal_encoder_batching)
+    set_tests_properties(test_metal_encoder_batching PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:"
+        ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=0")
+
     add_test(NAME test_metal_autorelease COMMAND test_command_context)
     set_tests_properties(test_metal_autorelease PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "MISSING POOLS:"
@@ -253,11 +297,11 @@ endif()
 set(task_shader_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/task_shader.task.${NOGRAPHICSAPI_SHADER_EXTENSION})
 set(task_mesh_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/task_mesh.mesh.${NOGRAPHICSAPI_SHADER_EXTENSION})
 set(task_fragment_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/task_mesh.frag.${NOGRAPHICSAPI_SHADER_EXTENSION})
-NoGraphicsAPI_compile_slang(${task_shader_code} ${CMAKE_CURRENT_SOURCE_DIR}/task_shader.slang taskMain amplification
+NoGraphicsAPI_compile_slang(${task_shader_code} ${CMAKE_CURRENT_SOURCE_DIR}/task_shader.slang taskMain amplification DESCRIPTOR_BUFFER_FALLBACK
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/task_shader_shared.h ${CMAKE_CURRENT_SOURCE_DIR}/task_shader_common.h)
-NoGraphicsAPI_compile_slang(${task_mesh_code} ${CMAKE_CURRENT_SOURCE_DIR}/task_mesh.slang meshMain mesh
+NoGraphicsAPI_compile_slang(${task_mesh_code} ${CMAKE_CURRENT_SOURCE_DIR}/task_mesh.slang meshMain mesh DESCRIPTOR_BUFFER_FALLBACK
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/task_mesh_shared.h ${CMAKE_CURRENT_SOURCE_DIR}/task_shader_common.h)
-NoGraphicsAPI_compile_slang(${task_fragment_code} ${CMAKE_CURRENT_SOURCE_DIR}/task_mesh.slang fragmentMain fragment
+NoGraphicsAPI_compile_slang(${task_fragment_code} ${CMAKE_CURRENT_SOURCE_DIR}/task_mesh.slang fragmentMain fragment DESCRIPTOR_BUFFER_FALLBACK
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/task_mesh_shared.h ${CMAKE_CURRENT_SOURCE_DIR}/task_shader_common.h)
 add_executable(test_task_shader task_shader_test.cpp ${task_shader_code} ${task_mesh_code} ${task_fragment_code})
 NoGraphicsAPI_disable_exceptions(test_task_shader)
@@ -281,11 +325,11 @@ endif()
 set(root_data_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/root_data.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
 set(root_aligned_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/root_data_aligned.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
 set(root_generate_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/root_data_generate.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
-NoGraphicsAPI_compile_slang(${root_data_code} ${CMAKE_CURRENT_SOURCE_DIR}/root_data.slang computeMain compute
+NoGraphicsAPI_compile_slang(${root_data_code} ${CMAKE_CURRENT_SOURCE_DIR}/root_data.slang computeMain compute DESCRIPTOR_BUFFER_FALLBACK
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/root_data_shared.h)
-NoGraphicsAPI_compile_slang(${root_aligned_code} ${CMAKE_CURRENT_SOURCE_DIR}/root_data.slang computeMain compute
+NoGraphicsAPI_compile_slang(${root_aligned_code} ${CMAKE_CURRENT_SOURCE_DIR}/root_data.slang computeMain compute DESCRIPTOR_BUFFER_FALLBACK
     DEFINES ROOT_DATA_ALIGNMENT=16 DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/root_data_shared.h)
-NoGraphicsAPI_compile_slang(${root_generate_code} ${CMAKE_CURRENT_SOURCE_DIR}/root_data_generate.slang computeMain compute
+NoGraphicsAPI_compile_slang(${root_generate_code} ${CMAKE_CURRENT_SOURCE_DIR}/root_data_generate.slang computeMain compute DESCRIPTOR_BUFFER_FALLBACK
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/root_data_generate_shared.h ${CMAKE_CURRENT_SOURCE_DIR}/root_data_shared.h)
 add_executable(test_root_data root_data_test.cpp ${root_data_code} ${root_aligned_code} ${root_generate_code})
 NoGraphicsAPI_disable_exceptions(test_root_data)
@@ -297,8 +341,18 @@ add_test(NAME test_root_data_aligned COMMAND test_root_data ${root_aligned_code}
 set_tests_properties(test_root_data test_root_data_aligned PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 
+set(root_storage16_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/root_storage16.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
+NoGraphicsAPI_compile_slang(${root_storage16_code} ${CMAKE_CURRENT_SOURCE_DIR}/root_storage16.slang computeMain compute DESCRIPTOR_BUFFER_FALLBACK
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/root_storage16_shared.h)
+add_executable(test_root_storage16 root_storage16_test.cpp ${root_storage16_code})
+NoGraphicsAPI_disable_exceptions(test_root_storage16)
+target_link_libraries(test_root_storage16 PRIVATE NoGraphicsAPI::NoGraphicsAPI NoGraphicsAPIUtility::types)
+target_compile_definitions(test_root_storage16 PRIVATE NOGRAPHICSAPI_ROOT_STORAGE16_PATH="${root_storage16_code}")
+add_test(NAME test_root_storage16 COMMAND test_root_storage16)
+set_tests_properties(test_root_storage16 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+
 set(shader_abi_code ${CMAKE_CURRENT_BINARY_DIR}/shaders/shader_abi.comp.${NOGRAPHICSAPI_SHADER_EXTENSION})
-NoGraphicsAPI_compile_slang(${shader_abi_code} ${CMAKE_CURRENT_SOURCE_DIR}/shader_abi.slang computeMain compute
+NoGraphicsAPI_compile_slang(${shader_abi_code} ${CMAKE_CURRENT_SOURCE_DIR}/shader_abi.slang computeMain compute DESCRIPTOR_BUFFER_FALLBACK
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shader_abi_shared.h)
 add_executable(test_shader_abi shader_abi_test.cpp ${shader_abi_code})
 NoGraphicsAPI_disable_exceptions(test_shader_abi)
@@ -319,7 +373,7 @@ if(NOT APPLE)
     target_compile_definitions(NoGraphicsAPI_buffer_commands PRIVATE
         NOGRAPHICSAPI_TEST_BUFFER_COMMANDS $<TARGET_PROPERTY:NoGraphicsAPI,COMPILE_DEFINITIONS>)
 
-    set(buffer_command_tests test_command_addresses test_texture_copy test_texture_alias test_root_data test_task_shader test_render_continuation
+    set(buffer_command_tests test_barrier_batch test_command_addresses test_texture_copy test_texture_alias test_root_data test_task_shader test_render_continuation
         test_command_context test_timeline_retirement test_multithreading test_queue_families test_shader_abi)
     foreach(original IN LISTS buffer_command_tests)
         get_target_property(test_sources ${original} SOURCES)
@@ -342,6 +396,66 @@ if(NOT APPLE)
         set_tests_properties(${original}_buffer_commands PROPERTIES
             SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
     endforeach()
+
+    # Exercise descriptor buffers and core presentation even on a descriptor-heap device.
+    add_library(NoGraphicsAPI_descriptor_buffer STATIC ${PROJECT_SOURCE_DIR}/${NoGraphicsAPI_backend_source})
+    target_compile_features(NoGraphicsAPI_descriptor_buffer PUBLIC cxx_std_20)
+    target_include_directories(NoGraphicsAPI_descriptor_buffer PUBLIC ${PROJECT_SOURCE_DIR}/include)
+    get_target_property(backend_options NoGraphicsAPI COMPILE_OPTIONS)
+    target_compile_options(NoGraphicsAPI_descriptor_buffer PRIVATE ${backend_options})
+    get_target_property(backend_libraries NoGraphicsAPI LINK_LIBRARIES)
+    target_link_libraries(NoGraphicsAPI_descriptor_buffer PRIVATE ${backend_libraries})
+    target_compile_definitions(NoGraphicsAPI_descriptor_buffer PRIVATE
+        NOGRAPHICSAPI_TEST_BUFFER_COMMANDS NOGRAPHICSAPI_TEST_DESCRIPTOR_BUFFER NOGRAPHICSAPI_TEST_LEGACY_PRESENTATION $<TARGET_PROPERTY:NoGraphicsAPI,COMPILE_DEFINITIONS>)
+
+    set(descriptor_buffer_tests test_barrier_batch test_command_addresses test_texture_copy test_texture_alias test_root_data test_task_shader test_render_continuation
+        test_command_context test_timeline_retirement test_multithreading test_queue_families test_shader_abi)
+    list(APPEND descriptor_buffer_tests test_texture_views test_root_storage16)
+    if(WIN32)
+        list(APPEND descriptor_buffer_tests test_presentation)
+    endif()
+    foreach(original IN LISTS descriptor_buffer_tests)
+        get_target_property(test_sources ${original} SOURCES)
+        list(FILTER test_sources INCLUDE REGEX "\\.(cpp|mm)$")
+        get_target_property(test_definitions ${original} COMPILE_DEFINITIONS)
+        add_executable(${original}_descriptor_buffer ${test_sources})
+        add_dependencies(${original}_descriptor_buffer ${original})
+        target_link_libraries(${original}_descriptor_buffer PRIVATE NoGraphicsAPI_descriptor_buffer NoGraphicsAPIUtility::types Threads::Threads)
+        if(test_definitions)
+            target_compile_definitions(${original}_descriptor_buffer PRIVATE ${test_definitions})
+        endif()
+        get_target_property(test_options ${original} COMPILE_OPTIONS)
+        if(test_options)
+            target_compile_options(${original}_descriptor_buffer PRIVATE ${test_options})
+        endif()
+        if(original STREQUAL "test_root_data")
+            target_sources(${original}_descriptor_buffer PRIVATE ${PROJECT_SOURCE_DIR}/utility/src/bump_allocator.cpp)
+        endif()
+        add_test(NAME ${original}_descriptor_buffer COMMAND ${original}_descriptor_buffer)
+        set_tests_properties(${original}_descriptor_buffer PROPERTIES
+            SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+    endforeach()
+    if(WIN32)
+        add_library(NoGraphicsAPI_legacy_presentation STATIC ${PROJECT_SOURCE_DIR}/${NoGraphicsAPI_backend_source})
+        target_compile_features(NoGraphicsAPI_legacy_presentation PUBLIC cxx_std_20)
+        target_include_directories(NoGraphicsAPI_legacy_presentation PUBLIC ${PROJECT_SOURCE_DIR}/include)
+        target_compile_options(NoGraphicsAPI_legacy_presentation PRIVATE ${backend_options})
+        target_link_libraries(NoGraphicsAPI_legacy_presentation PRIVATE ${backend_libraries})
+        target_compile_definitions(NoGraphicsAPI_legacy_presentation PRIVATE
+            NOGRAPHICSAPI_TEST_LEGACY_PRESENTATION $<TARGET_PROPERTY:NoGraphicsAPI,COMPILE_DEFINITIONS>)
+        add_executable(test_presentation_legacy presentation_test.cpp)
+        add_dependencies(test_presentation_legacy test_presentation)
+        NoGraphicsAPI_disable_exceptions(test_presentation_legacy)
+        target_link_libraries(test_presentation_legacy PRIVATE NoGraphicsAPI_legacy_presentation)
+        target_compile_definitions(test_presentation_legacy PRIVATE $<TARGET_PROPERTY:test_presentation,COMPILE_DEFINITIONS>)
+        add_test(NAME test_presentation_legacy COMMAND test_presentation_legacy)
+        add_test(NAME test_presentation_legacy_color_space_switch COMMAND test_presentation_legacy --switch-color-space)
+        add_test(NAME test_presentation_legacy_vsync COMMAND test_presentation_legacy --switch-vsync)
+        add_test(NAME test_presentation_descriptor_buffer_color_space_switch COMMAND test_presentation_descriptor_buffer --switch-color-space)
+        set_tests_properties(test_presentation_legacy test_presentation_legacy_color_space_switch test_presentation_legacy_vsync
+            test_presentation_descriptor_buffer_color_space_switch PROPERTIES
+            SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
+    endif()
 endif()
 
 if(APPLE)
@@ -354,7 +468,34 @@ if(APPLE)
         ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=0")
 endif()
 
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    add_executable(test_metal_overlay_sync metal_overlay_sync_test.mm)
+    NoGraphicsAPI_disable_exceptions(test_metal_overlay_sync)
+    target_link_libraries(test_metal_overlay_sync PRIVATE NoGraphicsAPI::NoGraphicsAPI)
+    add_test(NAME test_metal_overlay_sync COMMAND test_metal_overlay_sync)
+    add_test(NAME test_metal_overlay_sync_draw COMMAND test_metal_overlay_sync --overlay)
+    add_test(NAME test_metal_overlay_sync_commit COMMAND test_metal_overlay_sync --overlay-on-commit)
+    set_tests_properties(test_metal_overlay_sync test_metal_overlay_sync_draw test_metal_overlay_sync_commit PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 15 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:"
+        ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=0")
+endif()
+
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME test_metal_root_compiler COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/metal_root_test.py"
+        "${NOGRAPHICSAPI_SLANGC}" "${CMAKE_CURRENT_BINARY_DIR}/metal-root-test" "${NOGRAPHICSAPI_METAL_SDK}" "${NOGRAPHICSAPI_METAL_TARGET}")
+    set_tests_properties(test_metal_root_compiler PROPERTIES TIMEOUT 60)
+endif()
+
 if(NOT APPLE)
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME test_shader_compiler COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shader_compiler_test.py"
+        "${NOGRAPHICSAPI_SLANGC}" "${NOGRAPHICSAPI_SPIRV_VAL}" "${CMAKE_CURRENT_BINARY_DIR}/compiler-test")
+    set_tests_properties(test_shader_compiler PROPERTIES TIMEOUT 60)
+    add_test(NAME test_shader_install COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shader_install_test.py"
+        "${CMAKE_COMMAND}" "${PROJECT_BINARY_DIR}" "$<CONFIG>" "${CMAKE_GENERATOR}" "${CMAKE_GENERATOR_PLATFORM}"
+        "${NOGRAPHICSAPI_SLANGC}" "${NOGRAPHICSAPI_SPIRV_VAL}")
+    set_tests_properties(test_shader_install PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     add_executable(test_startup_failures startup_failures_test.cpp ${queue_family_spv} ${continuation_vertex_spv} ${continuation_fragment_spv})
     NoGraphicsAPI_disable_exceptions(test_startup_failures)
     target_compile_features(test_startup_failures PRIVATE cxx_std_20)
@@ -367,3 +508,18 @@ if(NOT APPLE)
     add_test(NAME test_startup_failures COMMAND test_startup_failures)
     set_tests_properties(test_startup_failures PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error;NoGraphicsAPI validation:")
 endif()
+
+# Shared shader outputs need one build owner before their independent test executables run custom commands.
+get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(target IN LISTS test_targets)
+    get_target_property(sources ${target} SOURCES)
+    foreach(source IN LISTS sources)
+        if(source MATCHES "\\.${NOGRAPHICSAPI_SHADER_EXTENSION}$")
+            string(MD5 shader_id "${source}")
+            if(NOT TARGET test_shader_${shader_id})
+                add_custom_target(test_shader_${shader_id} DEPENDS "${source}")
+            endif()
+            add_dependencies(${target} test_shader_${shader_id})
+        endif()
+    endforeach()
+endforeach()

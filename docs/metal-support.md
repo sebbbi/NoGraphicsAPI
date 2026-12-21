@@ -47,6 +47,10 @@ texture and sampler heaps with indexed write/copy operations; Vulkan keeps its m
 storage behind the same interface. Applications still own the slots and must retain their contents
 and referenced textures until GPU use finishes.
 
+`TextureDesc::srgb_views` allows paired sRGB/UNORM sampled and attachment views; select attachment formats with `RenderViewDesc::format`.
+Metal uses the native sRGB pairing without the general pixel-format-view usage flag, so render-target compression remains eligible.
+General compatible reinterpretations require `TextureDesc::mutable_format`.
+
 Stock Slang has no texture-pool indexing operator. The shared shader header supplies the handle
 reinterpretation, following the tested [MSL heap experiment](https://github.com/sebbbi/msl_heap).
 `gpu_texture<T>(index)` and `gpu_sampler(index)` inline on both backends; no Slang fork is required.
@@ -79,26 +83,41 @@ counts; NoGraphicsAPI does not emulate an indirect command.
 Metal 4 does not imply BC texture compression support. Query the required texture formats before
 choosing assets; ASTC is available throughout the baseline.
 
-Presentation currently supports only `ColorSpace::srgb`. `create_device()` and `set_swapchain_format()`
-return `Error::unsupported` for `ColorSpace::extended_srgb_linear`; EDR layer configuration is not implemented.
-After `wait_idle()`, with no acquired frame, the setter accepts the current format or switches between
-`Format::bgra8_unorm` and `Format::bgra8_srgb` without replacing application resources.
+Presentation supports `Format::bgra8_unorm` or `Format::bgra8_srgb` with `ColorSpace::srgb`, and
+`Format::rgba16_float` with `ColorSpace::extended_srgb_linear`. Both initialization and live switching configure the
+CAMetalLayer pixel format, color-space tag and EDR flag together. Explicit Core Animation transactions commit initialization and mode changes
+on rendering threads without a run loop. The linear EDR path leaves metadata nil for application tone mapping; 1.0 represents current SDR white.
+Display capability and headroom belong to the application.
+After `wait_idle()`, with no acquired frame, `set_swapchain_format()` switches these modes without replacing application resources.
+Unsupported pairs return `Error::unsupported` without changing the previous presentation mode.
 
 Metal 4 presents directly with framebuffer-only drawables by default. On macOS, set
 `DeviceDesc::steam_overlay_compatibility = true` to allow drawable texture views and use Steam's classic Metal presentation hook.
-Rendering stays on Metal 4; a separate presentation command buffer waits for its completion on the GPU.
-This adds one submission per frame and gives up framebuffer-only drawable optimizations. `wait_idle()` also drains the presentation queue.
+Rendering stays on Metal 4. GPU-only events hand work to the classic presentation buffer and back to the render queue,
+which signals drawable readiness after the overlay hook's commands finish. A following classic buffer signals completion so
+writes appended by the `commit` hook are included. Unlike a shared-event wait, this allows presentation to be scheduled before
+rendering completes. Application completion timelines still cover application rendering.
+This adds two submissions per frame and gives up framebuffer-only drawable optimizations. `wait_idle()` also drains the presentation queue.
 The flag has no effect on Vulkan, iOS or headless devices.
 Use three drawables to keep scanout from starving a two-frame renderer on Apple displays.
+`set_present_interval()` supplies a minimum drawable duration when display synchronization is enabled. Both direct Metal 4 presentation
+and the classic Steam hook honor it. Zero restores ordinary presentation; the call adds no CPU sleep.
+`acquire()` obtains a drawable from the device's layer. Applications can submit offscreen work before acquiring the drawable
+for the final presentation pass. Display-link scheduling belongs to the application.
 
 ## Synchronization
 
-Compute encoders are implicit: binding a compute PSO opens one, and dispatches reuse it until a barrier,
-render pass, timestamp or command-buffer end closes it. Independent dispatches can overlap;
+Compute encoders open on the first dispatch or copy and remain open across barriers until a
+render pass, timestamp or command-buffer end closes them. Independent dispatches can overlap;
 dependent accesses need explicit barriers. Additional compute queues are supported, with timeline waits between queues.
 Compute bindings survive internal encoder splits, but are cleared at explicit render-pass boundaries.
 
-On Metal 4, resource-free barriers map to Metal producer barriers. Fragment, depth and color destinations wait
+Barriers combine intra-encoder dependencies with queue scopes covering earlier and later encoders, including subsequent submissions.
+Compute dependencies within an encoder stay at their recorded positions. Producer barriers targeting subsequent encoders are merged
+by stage and visibility and emitted at the end of that compute encoder. `Stage::dispatch_indirect` synchronizes dispatch arguments
+without including graphics stages; `Stage::indirect` includes both draw and dispatch arguments.
+Between passes, barriers accumulate by destination stage and visibility until the next real encoder starts;
+only a trailing barrier with no encoder requires its own encoder. Fragment, depth and color destinations wait
 at fragment/tile stages, allowing independent vertex, object and mesh work to overlap previous passes.
 Compute and copy work use their own scopes. Write dependencies request device visibility;
 execution-only dependencies do not flush caches.

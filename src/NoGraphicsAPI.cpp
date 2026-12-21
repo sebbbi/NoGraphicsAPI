@@ -1,4 +1,5 @@
 #include <NoGraphicsAPI/NoGraphicsAPI.hpp>
+#include "shader_package.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -12,10 +13,19 @@
 #endif
 
 #include <vulkan/vulkan.h>
+#if defined(__linux__)
+// Vulkan uses only these Xlib handle types. Keep Xlib headers out of headless and Wayland builds.
+typedef struct _XDisplay Display;
+typedef unsigned long Window;
+typedef unsigned long VisualID;
+#include <vulkan/vulkan_xlib.h>
+#include <vulkan/vulkan_wayland.h>
+#endif
 
 #include <NoGraphicsAPI/bit.hpp>
 #include "BufferAddressMap.hpp"
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,16 +46,18 @@ thread_local ErrorCallback error_callback = nullptr;
 
 constexpr uint32 max_device_extensions = 512;
 constexpr uint32 max_instance_extensions = 256;
-constexpr uint32 max_instance_layers = 64;
+[[maybe_unused]] constexpr uint32 max_instance_layers = 64;
 constexpr uint32 max_physical_devices = 32;
 constexpr uint32 max_queue_families = 64;
 constexpr uint32 queue_type_count = 3; // General, compute-only, copy-only.
 constexpr uint32 max_color_attachments = 8;
 constexpr uint32 max_swapchain_images = 8;
-constexpr VkPresentModeKHR swapchain_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+constexpr uint32 max_present_modes = 16;
 constexpr uint32 gpu_allocation_alignment = 16;
-constexpr uint32 max_surface_formats = 64;
+constexpr uint32 max_surface_formats = 256; // Wayland exposes many format and color space pairs.
 constexpr uint32 format_count = static_cast<uint32>(Format::undefined);
+constexpr VkShaderStageFlags descriptor_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TASK_BIT_EXT |
+    VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
 enum class DescriptorHeapType : uint8
 {
@@ -164,11 +176,11 @@ constexpr bool has_flag(T value, T flag)
     return (static_cast<U>(value) & static_cast<U>(flag)) != 0;
 }
 
-bool has_name(Span<const VkExtensionProperties> values, const char* name)
+bool has_name(Span<const VkExtensionProperties> values, const char* name, uint32 minimum_revision = 1)
 {
     for (size_t index = 0; index < values.size; ++index)
     {
-        if (strcmp(values.data[index].extensionName, name) == 0)
+        if (strcmp(values.data[index].extensionName, name) == 0 && values.data[index].specVersion >= minimum_revision)
             return true;
     }
     return false;
@@ -260,6 +272,28 @@ uint64 divide_up(uint64 value, uint64 divisor) noexcept
 {
     assert(divisor != 0);
     return value / divisor + (value % divisor != 0 ? 1u : 0u);
+}
+
+[[nodiscard]] constexpr Format srgb_view_pair(Format format) noexcept
+{
+    switch (format)
+    {
+    case Format::r8_srgb: return Format::r8_unorm;
+    case Format::r8_unorm: return Format::r8_srgb;
+    case Format::rg8_srgb: return Format::rg8_unorm;
+    case Format::rg8_unorm: return Format::rg8_srgb;
+    case Format::rgba8_srgb: return Format::rgba8_unorm;
+    case Format::rgba8_unorm: return Format::rgba8_srgb;
+    case Format::bgra8_srgb: return Format::bgra8_unorm;
+    case Format::bgra8_unorm: return Format::bgra8_srgb;
+    case Format::astc_4x4_srgb: return Format::astc_4x4_unorm;
+    case Format::astc_4x4_unorm: return Format::astc_4x4_srgb;
+    case Format::bc3_srgb: return Format::bc3_unorm;
+    case Format::bc3_unorm: return Format::bc3_srgb;
+    case Format::bc7_srgb: return Format::bc7_unorm;
+    case Format::bc7_unorm: return Format::bc7_srgb;
+    default: return Format::undefined;
+    }
 }
 
 constexpr bool compatible_view_formats(Format image_format, Format view_format) noexcept
@@ -355,7 +389,7 @@ constexpr uint32 known_texture_usage_bits =
     static_cast<uint32>(TextureUsage::transfer_source) |
     static_cast<uint32>(TextureUsage::transfer_destination);
 
-bool has_valid_texture_usage_bits(TextureUsage usage) noexcept
+[[maybe_unused]] bool has_valid_texture_usage_bits(TextureUsage usage) noexcept
 {
     const uint32 bits = static_cast<uint32>(usage);
     return bits != 0 && (bits & ~known_texture_usage_bits) == 0;
@@ -422,7 +456,7 @@ VkBlendFactor to_vk(BlendFactor factor)
 constexpr VkPipelineStageFlags2 to_vk(Stage stages)
 {
     VkPipelineStageFlags2 result = 0;
-    if (has_flag(stages, Stage::indirect)) result |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    if (has_flag(stages, Stage::indirect | Stage::dispatch_indirect)) result |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
     if (has_flag(stages, Stage::index_input)) result |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
     if (has_flag(stages, Stage::vertex)) result |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
     if (has_flag(stages, Stage::task)) result |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
@@ -439,10 +473,11 @@ constexpr VkPipelineStageFlags2 to_vk(Stage stages)
 
 static_assert(to_vk(Stage::all_commands) == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 static_assert(to_vk(Stage::task) == VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT);
+static_assert(to_vk(Stage::dispatch_indirect) == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
 static_assert(to_vk(Stage::all_commands | Stage::host) ==
               (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT));
 
-VkAccessFlags2 to_vk(Access accesses)
+VkAccessFlags2 to_vk(Access accesses, bool descriptor_heap)
 {
     VkAccessFlags2 result = 0;
     if (has_flag(accesses, Access::transfer_read)) result |= VK_ACCESS_2_TRANSFER_READ_BIT;
@@ -457,7 +492,9 @@ VkAccessFlags2 to_vk(Access accesses)
     if (has_flag(accesses, Access::indirect_read)) result |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
     if (has_flag(accesses, Access::index_read)) result |= VK_ACCESS_2_INDEX_READ_BIT;
     if (has_flag(accesses, Access::host_read)) result |= VK_ACCESS_2_HOST_READ_BIT;
-    if (has_flag(accesses, Access::descriptor_read)) result |= VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT | VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT;
+    if (has_flag(accesses, Access::host_write)) result |= VK_ACCESS_2_HOST_WRITE_BIT;
+    if (has_flag(accesses, Access::descriptor_read)) result |= descriptor_heap
+        ? VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT | VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT : VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
     return result;
 }
 
@@ -465,6 +502,8 @@ constexpr VkBufferUsageFlags universal_buffer_usage =
     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+// Including uniform-buffer usage guarantees that the base device address can host a native heap root at offset zero.
+constexpr VkBufferUsageFlags native_root_buffer_usage = universal_buffer_usage | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 
 constexpr VkMemoryPropertyFlags cpu_visible_memory_properties =
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
@@ -494,6 +533,10 @@ namespace detail
 
 struct DeviceFunctions
 {
+    PFN_vkGetDescriptorEXT get_descriptor = nullptr;
+    PFN_vkGetDescriptorSetLayoutBindingOffsetEXT get_descriptor_offset = nullptr;
+    PFN_vkCmdBindDescriptorBuffersEXT cmd_bind_descriptor_buffers = nullptr;
+    PFN_vkCmdSetDescriptorBufferOffsetsEXT cmd_set_descriptor_offsets = nullptr;
     PFN_vkWriteSamplerDescriptorsEXT write_sampler_descriptors = nullptr;
     PFN_vkWriteResourceDescriptorsEXT write_resource_descriptors = nullptr;
     PFN_vkCmdBindSamplerHeapEXT cmd_bind_sampler_heap = nullptr;
@@ -598,12 +641,21 @@ struct GpuHeapOwner
     detail::BufferRecord* record = nullptr;
 };
 
+struct DescriptorObject
+{
+    VkImageView view = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    uint32 references = 1;
+};
+
 struct TextureDescriptorHeap
 {
     Device* state = nullptr;
     GpuHeap storage = {};
     byte* descriptors = nullptr;
     uint32 capacity = 0;
+    DescriptorObject** objects = nullptr;
+    VkDeviceSize storage_offset = 0;
 };
 
 struct SamplerDescriptorHeap
@@ -612,6 +664,7 @@ struct SamplerDescriptorHeap
     GpuHeap storage = {};
     byte* descriptors = nullptr;
     uint32 capacity = 0;
+    DescriptorObject** objects = nullptr;
 };
 
 struct TextureHeapOwner
@@ -637,9 +690,14 @@ struct CommandBuffer
     uint64** timestamp_destinations = nullptr;
     uint64* timestamp_results = nullptr;
     uint32 timestamp_count = 0;
+    VkMemoryBarrier2 pending_barrier{};
+    VkImageMemoryBarrier2 acquire_barrier{};
     Swapchain* swapchain = nullptr;
     bool submitted = false;
     bool has_epilogue = false;
+    TextureDescriptorHeap* texture_descriptors = nullptr;
+    SamplerDescriptorHeap* sampler_descriptors = nullptr;
+    VkQueueFlags queue_flags = 0;
 };
 
 struct CommandPool
@@ -650,6 +708,7 @@ struct CommandPool
     CommandBuffer* last = nullptr;
     CommandBuffer* next_buffer = nullptr;
     bool timestamps = false;
+    VkQueueFlags queue_flags = 0;
 };
 
 namespace detail
@@ -660,6 +719,7 @@ struct Queue
     VkQueue queue = VK_NULL_HANDLE;
     uint32 family_index = 0;
     bool timestamps = false;
+    VkQueueFlags flags = 0;
     VkCommandBufferSubmitInfo* command_submit_infos = nullptr;
     size_t command_submit_capacity = 0;
     VkSemaphoreSubmitInfo* wait_submit_infos = nullptr;
@@ -687,12 +747,25 @@ struct Device
     detail::Queue* queues = nullptr;
     uint32 queue_count = 0;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
+#if defined(__linux__)
+    const LinuxWindow* window = nullptr;
+    uint32x2 requested_extent{};
+#endif
     uint32 queue_families[queue_type_count]{};
     uint32 queue_family_count = 0;
     uint32 timestamp_query_count = 0;
     VkPhysicalDeviceMemoryProperties memory_properties{};
     VkPhysicalDeviceProperties physical_properties{};
     VkPhysicalDeviceDescriptorHeapPropertiesEXT heap_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT};
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptor_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
+    VkDescriptorSetLayout descriptor_layouts[4]{};
+    VkDeviceSize descriptor_offsets[3]{};
+    uint32 descriptor_counts[3]{};
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    bool descriptor_heap = false;
+    bool swapchain_maintenance = false;
+    PFN_vkGetSwapchainTimeDomainPropertiesEXT get_time_domains = nullptr;
+    uint64 present_interval_ns = 0;
     uint64 max_timeline_value_difference = 0;
     uint64 texture_heap_alignment = 16;
     uint32 texture_memory_type = VK_MAX_MEMORY_TYPES;
@@ -879,7 +952,7 @@ VkMemoryRequirements buffer_memory_requirements(Device& device, VkBufferUsageFla
 
 bool supports_gpu_heap_memory(Device& device) noexcept
 {
-    const VkMemoryRequirements ordinary = buffer_memory_requirements(device, universal_buffer_usage);
+    const VkMemoryRequirements ordinary = buffer_memory_requirements(device, device.descriptor_heap ? native_root_buffer_usage : universal_buffer_usage);
     uint32 memory_type = 0;
     if (!device.find_memory_type(ordinary.memoryTypeBits, cpu_visible_memory_properties, 0, ordinary.size, memory_type) ||
         !device.find_memory_type(ordinary.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, ordinary.size, memory_type,
@@ -887,8 +960,17 @@ bool supports_gpu_heap_memory(Device& device) noexcept
     {
         return false;
     }
-    const VkMemoryRequirements descriptor = buffer_memory_requirements(device, universal_buffer_usage | VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT);
-    return device.find_memory_type(descriptor.memoryTypeBits, cpu_visible_memory_properties, 0, descriptor.size, memory_type);
+    if (device.descriptor_heap)
+    {
+        const VkMemoryRequirements descriptor = buffer_memory_requirements(device, universal_buffer_usage | VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT);
+        return device.find_memory_type(descriptor.memoryTypeBits, cpu_visible_memory_properties, 0, descriptor.size, memory_type);
+    }
+    for (VkBufferUsageFlags usage : {VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT, VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT})
+    {
+        const VkMemoryRequirements descriptor = buffer_memory_requirements(device, VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | usage);
+        if (!device.find_memory_type(descriptor.memoryTypeBits, cpu_visible_memory_properties, 0, descriptor.size, memory_type)) return false;
+    }
+    return true;
 }
 
 bool fits_image_format_properties(const VkImageCreateInfo& image_info, const VkImageFormatProperties& properties) noexcept
@@ -1079,6 +1161,9 @@ Device::~Device()
     {
         destroy_present_context(present_contexts[index]);
     }
+    if (device && pipeline_layout) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
+    for (VkDescriptorSetLayout layout : descriptor_layouts)
+        if (device && layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
     if (device) vkDestroyDevice(device, nullptr);
     if (instance && surface) vkDestroySurfaceKHR(instance, surface, nullptr);
     if (instance && debug_messenger && destroy_debug_messenger) destroy_debug_messenger(instance, debug_messenger, nullptr);
@@ -1261,7 +1346,7 @@ GpuHeap Device::allocate_gpu_heap(VkDeviceSize size, MemoryType memory) noexcept
         avoided = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         break;
     case MemoryType::readback:
-        required = cpu_visible_memory_properties;
+        required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         preferred = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         break;
     default:
@@ -1270,7 +1355,8 @@ GpuHeap Device::allocate_gpu_heap(VkDeviceSize size, MemoryType memory) noexcept
     }
 
     GpuHeapOwner* heap = new GpuHeapOwner{.state = this};
-    if (!create_backing_buffer(heap->backing, size, universal_buffer_usage, required, preferred, avoided))
+    const VkBufferUsageFlags usage = descriptor_heap ? native_root_buffer_usage : universal_buffer_usage;
+    if (!create_backing_buffer(heap->backing, size, usage, required, preferred, avoided))
     {
         delete heap;
         return {};
@@ -1288,6 +1374,21 @@ GpuHeap Device::allocate_gpu_heap(VkDeviceSize size, MemoryType memory) noexcept
 
 GpuHeap Device::allocate_descriptor_heap(VkDeviceSize size, DescriptorHeapType type) noexcept
 {
+    if (!descriptor_heap)
+    {
+        GpuHeapOwner* heap = new GpuHeapOwner{.state = this};
+        const VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | (type == DescriptorHeapType::texture
+            ? VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT : VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT);
+        const VkDeviceSize alignment = descriptor_properties.descriptorBufferOffsetAlignment;
+        if (!create_backing_buffer(heap->backing, size + alignment - 1, usage, cpu_visible_memory_properties, 0))
+        {
+            delete heap;
+            return {};
+        }
+        const VkDeviceAddress address = align_up(heap->backing.address, alignment);
+        return {.range = {.cpu = static_cast<byte*>(heap->backing.mapped) + (address - heap->backing.address),
+                          .gpu = reinterpret_cast<byte*>(static_cast<uintptr>(address)), .size = size}, .owner = heap};
+    }
     const VkDeviceSize resource_alignment = heap_properties.imageDescriptorAlignment > heap_properties.bufferDescriptorAlignment
                                                 ? heap_properties.imageDescriptorAlignment
                                                 : heap_properties.bufferDescriptorAlignment;
@@ -1352,6 +1453,7 @@ struct Swapchain
     Device* state = nullptr;
     VkSwapchainKHR handle = VK_NULL_HANDLE;
     VkImage images[max_swapchain_images]{};
+    VkSemaphore rendered[max_swapchain_images]{};
     RenderView render_views[max_swapchain_images]{};
     bool initialized[max_swapchain_images]{};
     uint32 image_count = 0;
@@ -1360,6 +1462,9 @@ struct Swapchain
     uint32 height = 0;
     Format format = Format::bgra8_srgb;
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    bool relative_present = false;
+    uint64_t time_domain_id = 0;
     VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkCompositeAlphaFlagBitsKHR composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     detail::PresentContext* present_context = nullptr;
@@ -1398,21 +1503,19 @@ void record_image_barriers(VkCommandBuffer command_buffer, Span<const VkImageMem
     vkCmdPipelineBarrier2(command_buffer, &dependency);
 }
 
-void record_barrier(VkCommandBuffer command_buffer, Stage before, Access before_access, Stage after, Access after_access) noexcept
+void flush_barriers(CommandBuffer* commands) noexcept
 {
-    const VkMemoryBarrier2 memory_barrier{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        .srcStageMask = to_vk(before),
-        .srcAccessMask = to_vk(before_access),
-        .dstStageMask = to_vk(after),
-        .dstAccessMask = to_vk(after_access),
-    };
+    if (!commands->pending_barrier.sType && !commands->acquire_barrier.image) return;
     const VkDependencyInfo dependency{
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .memoryBarrierCount = 1,
-        .pMemoryBarriers = &memory_barrier,
+        .memoryBarrierCount = commands->pending_barrier.sType ? 1u : 0u,
+        .pMemoryBarriers = &commands->pending_barrier,
+        .imageMemoryBarrierCount = commands->acquire_barrier.image ? 1u : 0u,
+        .pImageMemoryBarriers = &commands->acquire_barrier,
     };
-    vkCmdPipelineBarrier2(command_buffer, &dependency);
+    vkCmdPipelineBarrier2(commands->command_buffer, &dependency);
+    commands->pending_barrier = {};
+    commands->acquire_barrier = {};
 }
 
 void make_heap_bind_info(GpuRange heap, VkDeviceSize reserved_alignment, VkDeviceSize reserved_size, VkBindHeapInfoEXT& output) noexcept
@@ -1460,24 +1563,38 @@ struct QueriedFeatures
     VkPhysicalDeviceVulkan13Features vulkan13{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan14Features vulkan14{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
     VkPhysicalDeviceDescriptorHeapFeaturesEXT descriptor_heap{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT};
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
     VkPhysicalDeviceDeviceAddressCommandsFeaturesKHR address_commands{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR};
     VkPhysicalDeviceShaderUntypedPointersFeaturesKHR untyped_pointers{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_UNTYPED_POINTERS_FEATURES_KHR};
     VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR unified_image_layouts{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR};
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_shader{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR swapchain_maintenance1{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR};
+    VkPhysicalDevicePresentTimingFeaturesEXT present_timing{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT};
 
-    explicit QueriedFeatures(bool presentation, bool include_unified_image_layouts, bool include_address_commands)
+    explicit QueriedFeatures(bool presentation, bool include_unified_image_layouts, bool include_address_commands, bool native_heap, bool relative_present)
     {
         core.pNext = &vulkan11;
         vulkan11.pNext = &vulkan12;
         vulkan12.pNext = &vulkan13;
         vulkan13.pNext = &vulkan14;
-        vulkan14.pNext = &descriptor_heap;
-        descriptor_heap.pNext = include_address_commands ? static_cast<void*>(&address_commands) : static_cast<void*>(&untyped_pointers);
-        address_commands.pNext = &untyped_pointers;
-        untyped_pointers.pNext = include_unified_image_layouts ? static_cast<void*>(&unified_image_layouts) : static_cast<void*>(&mesh_shader);
+        vulkan14.pNext = native_heap ? static_cast<void*>(&descriptor_heap) : static_cast<void*>(&descriptor_buffer);
+        descriptor_heap.pNext = &untyped_pointers;
+        untyped_pointers.pNext = &descriptor_buffer;
+        descriptor_buffer.pNext = include_address_commands ? static_cast<void*>(&address_commands) : static_cast<void*>(&unified_image_layouts);
+        address_commands.pNext = &unified_image_layouts;
         unified_image_layouts.pNext = &mesh_shader;
+        if (!include_unified_image_layouts)
+        {
+            descriptor_buffer.pNext = include_address_commands ? static_cast<void*>(&address_commands) : static_cast<void*>(&mesh_shader);
+            address_commands.pNext = &mesh_shader;
+        }
+        if (native_heap) untyped_pointers.pNext = descriptor_buffer.pNext;
         mesh_shader.pNext = presentation ? &swapchain_maintenance1 : nullptr;
+        if (relative_present)
+        {
+            present_timing.pNext = mesh_shader.pNext;
+            mesh_shader.pNext = &present_timing;
+        }
     }
 };
 
@@ -1486,6 +1603,7 @@ struct Candidate
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
     uint32 queue_families[queue_type_count]{};
     uint32 queue_counts[queue_type_count]{};
+    VkQueueFlags queue_flags[queue_type_count]{};
     bool timestamps[queue_type_count]{};
     uint32x3 copy_texture_granularity = {.x = 1, .y = 1, .z = 1};
     VkPhysicalDeviceProperties properties{};
@@ -1497,19 +1615,25 @@ struct Candidate
     bool texture_compression_astc = false;
     bool texture_compression_etc2 = false;
     bool storage_input_output16 = false;
+    bool storage_push_constant16 = false;
+    bool uniform_buffer16 = false;
     bool khr_swapchain_maintenance1 = false;
+    bool swapchain_maintenance = false;
+    bool relative_present = false;
+    bool descriptor_heap = false;
     VkPhysicalDeviceDescriptorHeapPropertiesEXT heap_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT};
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptor_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
     VkPhysicalDeviceVulkan12Properties vulkan12_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
     const char* missing_extensions[5]{};
     uint32 missing_extension_count = 0;
+    char rejection_reason[1536]{};
 };
 
-void append_capability_diagnostic(Span<char> message, const char* subject, Span<const char* const> missing_extensions) noexcept
+void append_capability_diagnostic(Span<char> message, const char* subject, Span<const char* const> missing_extensions,
+                                  const char* reason = "missing required Vulkan extensions:") noexcept
 {
     size_t length = strlen(message.data);
-    snprintf(message.data + length, message.size - length, "\n%s: %s", subject, missing_extensions.size
-        ? "missing required Vulkan extensions:"
-        : "required Vulkan 1.4, memory, shader, or presentation capabilities are unavailable.");
+    snprintf(message.data + length, message.size - length, "\n%s: %s", subject, reason);
     for (size_t index = 0; index < missing_extensions.size; ++index)
     {
         length = strlen(message.data);
@@ -1524,17 +1648,35 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     uint32 extension_count = 0;
     const Error extension_error = enumerate_device_extensions(physical_device, {extensions, max_device_extensions}, extension_count);
     if (extension_error != Error::none)
+    {
+        snprintf(output.rejection_reason, sizeof(output.rejection_reason), "device extension enumeration exceeds backend capacity.");
         return extension_error;
+    }
     const bool unified_image_layouts_extension = has_name(
         {extensions, extension_count},
         VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+#if defined(NOGRAPHICSAPI_TEST_DESCRIPTOR_BUFFER)
+    const bool heap_extension = false;
+#else
+    const bool heap_extension = has_name({extensions, extension_count}, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
+#endif
+    const bool untyped_extension = has_name({extensions, extension_count}, VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME);
+    const bool native_heap = heap_extension && untyped_extension;
+    if (!desc.allow_descriptor_buffer_fallback)
+    {
+        if (!heap_extension) output.missing_extensions[output.missing_extension_count++] = VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME;
+        if (!untyped_extension) output.missing_extensions[output.missing_extension_count++] = VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME;
+    }
+    else if (!native_heap && !has_name({extensions, extension_count}, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME))
+        output.missing_extensions[output.missing_extension_count++] = heap_extension
+            ? (untyped_extension ? "VK_EXT_descriptor_buffer" : "VK_KHR_shader_untyped_pointers or VK_EXT_descriptor_buffer")
+            : (untyped_extension ? "VK_EXT_descriptor_heap or VK_EXT_descriptor_buffer"
+                                 : "VK_EXT_descriptor_heap + VK_KHR_shader_untyped_pointers, or VK_EXT_descriptor_buffer");
     constexpr const char* required_extensions[]{
-        VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME,
-        VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME,
         VK_EXT_MESH_SHADER_EXTENSION_NAME,
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
     };
-    for (uint32 index = 0; index < (surface ? 4u : 3u); ++index)
+    for (uint32 index = 0; index < (surface ? 2u : 1u); ++index)
     {
         if (!has_name({extensions, extension_count}, required_extensions[index]))
             output.missing_extensions[output.missing_extension_count++] = required_extensions[index];
@@ -1543,28 +1685,29 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
                                             has_name({extensions, extension_count}, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
     const bool ext_swapchain_maintenance1 = ext_surface_maintenance1 &&
                                             has_name({extensions, extension_count}, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
-    if (surface && !khr_swapchain_maintenance1 && !ext_swapchain_maintenance1)
-    {
-        output.missing_extensions[output.missing_extension_count++] = khr_surface_maintenance1 && ext_surface_maintenance1
-            ? "VK_KHR_swapchain_maintenance1 or VK_EXT_swapchain_maintenance1"
-            : khr_surface_maintenance1 ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME : VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
-    }
     if (output.missing_extension_count) return Error::unsupported;
 
     Candidate result{
         .physical_device = physical_device,
     };
     result.heap_properties.pNext = &result.vulkan12_properties;
+    result.descriptor_properties.pNext = &result.vulkan12_properties;
     VkPhysicalDeviceProperties2 properties2{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-        .pNext = &result.heap_properties,
+        .pNext = native_heap ? static_cast<void*>(&result.heap_properties) : static_cast<void*>(&result.descriptor_properties),
     };
     vkGetPhysicalDeviceProperties2(physical_device, &properties2);
     result.properties = properties2.properties;
     result.heap_properties.pNext = nullptr;
+    result.descriptor_properties.pNext = nullptr;
     result.vulkan12_properties.pNext = nullptr;
     if (result.properties.apiVersion < VK_API_VERSION_1_4)
+    {
+        snprintf(output.rejection_reason, sizeof(output.rejection_reason), "Vulkan %u.%u.%u reported; Vulkan 1.4 is required.",
+            VK_API_VERSION_MAJOR(result.properties.apiVersion), VK_API_VERSION_MINOR(result.properties.apiVersion),
+            VK_API_VERSION_PATCH(result.properties.apiVersion));
         return Error::unsupported;
+    }
 
     vkGetPhysicalDeviceMemoryProperties(physical_device, &result.memory_properties);
     bool cpu_visible_memory = false;
@@ -1577,41 +1720,58 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
             break;
         }
     }
-    if (!cpu_visible_memory) return Error::unsupported;
+    if (!cpu_visible_memory)
+    {
+        snprintf(output.rejection_reason, sizeof(output.rejection_reason), "no device-local, host-visible, host-coherent memory type is available.");
+        return Error::unsupported;
+    }
 
     const bool address_commands_extension = has_name({extensions, extension_count}, VK_KHR_DEVICE_ADDRESS_COMMANDS_EXTENSION_NAME);
-    QueriedFeatures features(surface != VK_NULL_HANDLE, unified_image_layouts_extension, address_commands_extension);
+    const bool timing_extensions = surface && has_name({extensions, extension_count}, VK_EXT_PRESENT_TIMING_EXTENSION_NAME, 3)
+        && has_name({extensions, extension_count}, VK_KHR_PRESENT_ID_2_EXTENSION_NAME)
+        && has_name({extensions, extension_count}, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    QueriedFeatures features(surface && (khr_swapchain_maintenance1 || ext_swapchain_maintenance1),
+                             unified_image_layouts_extension, address_commands_extension, native_heap, timing_extensions);
     vkGetPhysicalDeviceFeatures2(physical_device, &features.core);
-    const bool required_features =
-        features.core.features.shaderInt16 == VK_TRUE &&
-        features.core.features.samplerAnisotropy == VK_TRUE &&
-        features.core.features.depthBiasClamp == VK_TRUE &&
-        features.core.features.independentBlend == VK_TRUE &&
-        features.core.features.fragmentStoresAndAtomics == VK_TRUE &&
-        features.core.features.vertexPipelineStoresAndAtomics == VK_TRUE &&
-        features.core.features.shaderStorageImageReadWithoutFormat == VK_TRUE &&
-        features.core.features.shaderStorageImageWriteWithoutFormat == VK_TRUE &&
-        features.core.features.multiDrawIndirect == VK_TRUE &&
-        features.core.features.drawIndirectFirstInstance == VK_TRUE &&
-        features.vulkan11.storageBuffer16BitAccess == VK_TRUE &&
-        features.vulkan11.storagePushConstant16 == VK_TRUE &&
-        features.vulkan11.shaderDrawParameters == VK_TRUE &&
-        features.vulkan12.shaderFloat16 == VK_TRUE &&
-        features.vulkan12.scalarBlockLayout == VK_TRUE &&
-        features.vulkan12.bufferDeviceAddress == VK_TRUE &&
-        features.vulkan12.timelineSemaphore == VK_TRUE &&
-        features.vulkan13.synchronization2 == VK_TRUE &&
-        features.vulkan13.dynamicRendering == VK_TRUE &&
-        features.vulkan13.maintenance4 == VK_TRUE &&
-        features.vulkan14.maintenance5 == VK_TRUE &&
-        features.descriptor_heap.descriptorHeap == VK_TRUE &&
-        features.untyped_pointers.shaderUntypedPointers == VK_TRUE &&
-        features.mesh_shader.meshShader == VK_TRUE &&
-        (features.core.features.textureCompressionBC == VK_TRUE ||
-         features.core.features.textureCompressionASTC_LDR == VK_TRUE) &&
-        (!surface || features.swapchain_maintenance1.swapchainMaintenance1 == VK_TRUE);
-    if (!required_features)
-        return Error::unsupported;
+    struct RequiredFeature { VkBool32 available; const char* name; };
+    const RequiredFeature required_features[]{
+        {.available = features.core.features.shaderInt16, .name = "shaderInt16"},
+        {.available = features.core.features.samplerAnisotropy, .name = "samplerAnisotropy"},
+        {.available = features.core.features.depthBiasClamp, .name = "depthBiasClamp"},
+        {.available = features.core.features.independentBlend, .name = "independentBlend"},
+        {.available = features.core.features.fragmentStoresAndAtomics, .name = "fragmentStoresAndAtomics"},
+        {.available = features.core.features.vertexPipelineStoresAndAtomics, .name = "vertexPipelineStoresAndAtomics"},
+        {.available = features.core.features.multiDrawIndirect, .name = "multiDrawIndirect"},
+        {.available = features.core.features.drawIndirectFirstInstance, .name = "drawIndirectFirstInstance"},
+        {.available = features.vulkan11.storageBuffer16BitAccess, .name = "storageBuffer16BitAccess"},
+        {.available = features.vulkan11.shaderDrawParameters, .name = "shaderDrawParameters"},
+        {.available = features.vulkan12.shaderFloat16, .name = "shaderFloat16"},
+        {.available = features.vulkan12.scalarBlockLayout, .name = "scalarBlockLayout"},
+        {.available = features.vulkan12.bufferDeviceAddress, .name = "bufferDeviceAddress"},
+        {.available = features.vulkan12.timelineSemaphore, .name = "timelineSemaphore"},
+        {.available = features.vulkan13.synchronization2, .name = "synchronization2"},
+        {.available = features.vulkan13.dynamicRendering, .name = "dynamicRendering"},
+        {.available = features.vulkan13.maintenance4, .name = "maintenance4"},
+        {.available = features.vulkan14.maintenance5, .name = "maintenance5"},
+        {.available = native_heap ? features.descriptor_heap.descriptorHeap : VK_TRUE, .name = "descriptorHeap"},
+        {.available = native_heap ? features.untyped_pointers.shaderUntypedPointers : VK_TRUE, .name = "shaderUntypedPointers"},
+        {.available = native_heap ? VK_TRUE : features.descriptor_buffer.descriptorBuffer, .name = "descriptorBuffer"},
+        {.available = native_heap ? VK_TRUE : features.vulkan12.descriptorBindingVariableDescriptorCount, .name = "descriptorBindingVariableDescriptorCount"},
+        {.available = native_heap ? VK_TRUE : features.vulkan12.runtimeDescriptorArray, .name = "runtimeDescriptorArray"},
+        {.available = native_heap ? VK_TRUE : features.vulkan12.shaderSampledImageArrayNonUniformIndexing, .name = "shaderSampledImageArrayNonUniformIndexing"},
+        {.available = native_heap ? VK_TRUE : features.vulkan12.shaderStorageImageArrayNonUniformIndexing, .name = "shaderStorageImageArrayNonUniformIndexing"},
+        {.available = features.mesh_shader.meshShader, .name = "meshShader"},
+        {.available = features.mesh_shader.taskShader, .name = "taskShader"},
+    };
+    for (const RequiredFeature& feature : required_features)
+    {
+        if (feature.available == VK_TRUE) continue;
+        if (!output.rejection_reason[0])
+            snprintf(output.rejection_reason, sizeof(output.rejection_reason), "missing required Vulkan features:");
+        const size_t length = strlen(output.rejection_reason);
+        snprintf(output.rejection_reason + length, sizeof(output.rejection_reason) - length, "\n  %s", feature.name);
+    }
+    if (output.rejection_reason[0]) return Error::unsupported;
     result.unified_image_layouts = unified_image_layouts_extension && features.unified_image_layouts.unifiedImageLayouts == VK_TRUE;
 #if !defined(NOGRAPHICSAPI_TEST_BUFFER_COMMANDS)
     result.address_commands = address_commands_extension && features.address_commands.deviceAddressCommands == VK_TRUE;
@@ -1621,12 +1781,24 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     result.texture_compression_astc = features.core.features.textureCompressionASTC_LDR == VK_TRUE;
     result.texture_compression_etc2 = features.core.features.textureCompressionETC2 == VK_TRUE;
     result.storage_input_output16 = features.vulkan11.storageInputOutput16 == VK_TRUE;
+    result.storage_push_constant16 = features.vulkan11.storagePushConstant16 == VK_TRUE;
+    result.uniform_buffer16 = native_heap && features.vulkan11.uniformAndStorageBuffer16BitAccess == VK_TRUE;
     result.khr_swapchain_maintenance1 = khr_swapchain_maintenance1;
+    result.relative_present = features.present_timing.presentAtRelativeTime == VK_TRUE;
+    result.swapchain_maintenance = surface && features.swapchain_maintenance1.swapchainMaintenance1 == VK_TRUE;
+#if defined(NOGRAPHICSAPI_TEST_LEGACY_PRESENTATION)
+    result.swapchain_maintenance = false;
+#endif
+    result.descriptor_heap = native_heap;
 
     uint32 available_queue_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &available_queue_count, nullptr);
     if (available_queue_count > max_queue_families)
+    {
+        snprintf(output.rejection_reason, sizeof(output.rejection_reason), "queue family count %u exceeds backend capacity %u.",
+            available_queue_count, max_queue_families);
         return Error::unsupported;
+    }
     VkQueueFamilyProperties queues[max_queue_families]{};
     uint32 queue_count = available_queue_count;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &queue_count, queues);
@@ -1645,7 +1817,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
             type = 1;
         }
         else if ((flags & VK_QUEUE_TRANSFER_BIT) &&
-                 !(flags & ~(VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT | VK_QUEUE_PROTECTED_BIT)))
+                 !(flags & ~VkQueueFlags(VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT | VK_QUEUE_PROTECTED_BIT)))
         {
             type = 2;
         }
@@ -1666,6 +1838,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
         {
             result.queue_families[type] = index;
             result.queue_counts[type] = queues[index].queueCount;
+            result.queue_flags[type] = queues[index].queueFlags;
             result.timestamps[type] = desc.timestamp_query_count != 0 && queues[index].timestampValidBits == 64 && features.vulkan12.hostQueryReset;
             if (type == 2)
             {
@@ -1679,10 +1852,82 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     }
     if (result.queue_counts[0] == 0 || (desc.desired_compute_queue_count && result.queue_counts[1] == 0) ||
         (desc.desired_copy_queue_count && result.queue_counts[2] == 0))
+    {
+        snprintf(output.rejection_reason, sizeof(output.rejection_reason), "required queue families unavailable:%s%s%s",
+            result.queue_counts[0] ? "" : (surface ? " graphics + compute + presentation" : " graphics + compute"),
+            desc.desired_compute_queue_count && !result.queue_counts[1] ? " dedicated compute" : "",
+            desc.desired_copy_queue_count && !result.queue_counts[2] ? " dedicated copy" : "");
         return Error::unsupported;
+    }
 
     output = result;
     return Error::none;
+}
+
+Error create_descriptor_bindings(Device& device) noexcept
+{
+    if (device.descriptor_heap) return Error::none;
+
+    const VkPhysicalDeviceLimits& limits = device.physical_properties.limits;
+    const VkPhysicalDeviceDescriptorBufferPropertiesEXT& properties = device.descriptor_properties;
+    if (properties.maxDescriptorBufferBindings < 2 || !properties.maxResourceDescriptorBufferBindings ||
+        !properties.maxSamplerDescriptorBufferBindings || limits.maxBoundDescriptorSets < 4) return Error::unsupported;
+    constexpr VkDescriptorType types[]{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER};
+    const uint32 set_limits[]{limits.maxDescriptorSetSampledImages, limits.maxDescriptorSetStorageImages, limits.maxDescriptorSetSamplers};
+    const uint32 stage_limits[]{limits.maxPerStageDescriptorSampledImages, limits.maxPerStageDescriptorStorageImages, limits.maxPerStageDescriptorSamplers};
+    const VkDescriptorBindingFlags binding_flags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+        .bindingCount = 1,
+        .pBindingFlags = &binding_flags,
+    };
+    VkDescriptorSetLayoutCreateInfo layout_info{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+    };
+    Error error = error_from_vk(vkCreateDescriptorSetLayout(device.device, &layout_info, nullptr, &device.descriptor_layouts[0]),
+                                "vkCreateDescriptorSetLayout (empty)");
+    if (error != Error::none) return error;
+    // Each image namespace gets half the remaining per-stage resource budget.
+    uint32 sampler_limit = set_limits[2] < stage_limits[2] ? set_limits[2] : stage_limits[2];
+    if (sampler_limit > limits.maxPerStageResources / 3) sampler_limit = limits.maxPerStageResources / 3;
+    const uint32 image_limit = limits.maxPerStageResources > sampler_limit ? (limits.maxPerStageResources - sampler_limit) / 2 : 0;
+    for (uint32 index = 0; index < 3; ++index)
+    {
+        uint32 count = set_limits[index] < stage_limits[index] ? set_limits[index] : stage_limits[index];
+        const uint32 budget = index == 2 ? sampler_limit : image_limit;
+        if (count > budget) count = budget;
+        if (!count) return Error::unsupported;
+        VkDescriptorSetLayoutBinding binding{.binding = 0, .descriptorType = types[index], .descriptorCount = 1, .stageFlags = descriptor_stages};
+        layout_info.pNext = &flags_info;
+        layout_info.bindingCount = 1;
+        layout_info.pBindings = &binding;
+        VkDescriptorSetVariableDescriptorCountLayoutSupport variable_support{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT,
+        };
+        VkDescriptorSetLayoutSupport support{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT, .pNext = &variable_support};
+        vkGetDescriptorSetLayoutSupport(device.device, &layout_info, &support);
+        if (!support.supported || !variable_support.maxVariableDescriptorCount) return Error::unsupported;
+        binding.descriptorCount = count < variable_support.maxVariableDescriptorCount ? count : variable_support.maxVariableDescriptorCount;
+        vkGetDescriptorSetLayoutSupport(device.device, &layout_info, &support);
+        if (!support.supported) return Error::unsupported;
+        error = error_from_vk(vkCreateDescriptorSetLayout(device.device, &layout_info, nullptr, &device.descriptor_layouts[index + 1]),
+                              "vkCreateDescriptorSetLayout (descriptor buffer)");
+        if (error != Error::none) return error;
+        device.descriptor_counts[index] = binding.descriptorCount;
+        device.fn.get_descriptor_offset(device.device, device.descriptor_layouts[index + 1], 0, &device.descriptor_offsets[index]);
+    }
+    const VkPushConstantRange push_range{.stageFlags = descriptor_stages, .size = sizeof(void*)};
+    const VkPipelineLayoutCreateInfo pipeline_info{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 4,
+        .pSetLayouts = device.descriptor_layouts,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &push_range,
+    };
+    device.heap_properties.imageDescriptorSize = uint32(properties.sampledImageDescriptorSize + properties.storageImageDescriptorSize);
+    device.heap_properties.samplerDescriptorSize = uint32(properties.samplerDescriptorSize);
+    return error_from_vk(vkCreatePipelineLayout(device.device, &pipeline_info, nullptr, &device.pipeline_layout), "vkCreatePipelineLayout");
 }
 
 Error enumerate_physical_devices(VkInstance instance, Span<VkPhysicalDevice> values, uint32& count) noexcept
@@ -1704,6 +1949,17 @@ DeviceInit fail_device_creation(Device* device, Error error, const char* message
 
 Error recreate_swapchain(Swapchain& swapchain) noexcept;
 
+VkPresentModeKHR present_mode(const Device& device, bool vsync) noexcept
+{
+    if (vsync) return VK_PRESENT_MODE_FIFO_KHR;
+#if defined(__linux__)
+    if (device.window->wayland_surface) return VK_PRESENT_MODE_MAILBOX_KHR;
+#else
+    (void)device;
+#endif
+    return VK_PRESENT_MODE_IMMEDIATE_KHR;
+}
+
 } // namespace
 
 void set_error_callback(ErrorCallback callback) noexcept
@@ -1717,7 +1973,14 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     const bool presentation = desc.window != nullptr;
     assert(desc.desired_swapchain_image_count != 0 && desc.desired_swapchain_image_count <= max_swapchain_images &&
            "swapchain image count must fit the wrapper's presentation context array");
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    const char* surface_extension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#elif defined(__linux__)
+    const LinuxWindow* window = static_cast<const LinuxWindow*>(desc.window);
+    assert(!window || (window->display && bool(window->x11_window) != bool(window->wayland_surface)));
+    const char* surface_extension = window && window->wayland_surface ? VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME : VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+#else
+    const char* surface_extension = nullptr;
     if (presentation)
         return {.error = Error::unsupported};
 #endif
@@ -1740,22 +2003,26 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     error = enumerate_instance_extensions({instance_extensions, max_instance_extensions}, instance_extension_count);
     if (error != Error::none)
         return fail_device_creation(state, error);
-#if defined(_WIN32)
     state->swapchain_color_space_enabled = presentation &&
         has_name({instance_extensions, instance_extension_count}, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+#if defined(NOGRAPHICSAPI_TEST_LEGACY_PRESENTATION)
+    constexpr bool khr_surface_maintenance1 = false;
+    constexpr bool ext_surface_maintenance1 = false;
+#else
     const bool khr_surface_maintenance1 = presentation && has_name(
         {instance_extensions, instance_extension_count},
         VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
     const bool ext_surface_maintenance1 = presentation && has_name(
         {instance_extensions, instance_extension_count},
         VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+#endif
     if (presentation)
     {
         const char* missing_extensions[5]{};
         uint32 missing_extension_count = 0;
-        constexpr const char* required_extensions[]{
+        const char* required_extensions[]{
             VK_KHR_SURFACE_EXTENSION_NAME,
-            VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+            surface_extension,
             VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
         };
         for (const char* name : required_extensions)
@@ -1763,8 +2030,6 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             if (!has_name({instance_extensions, instance_extension_count}, name))
                 missing_extensions[missing_extension_count++] = name;
         }
-        if (!khr_surface_maintenance1 && !ext_surface_maintenance1)
-            missing_extensions[missing_extension_count++] = "VK_KHR_surface_maintenance1 or VK_EXT_surface_maintenance1";
         if (desc.swapchain_color_space != ColorSpace::srgb && !state->swapchain_color_space_enabled)
             missing_extensions[missing_extension_count++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
         if (missing_extension_count)
@@ -1774,10 +2039,6 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             return fail_device_creation(state, Error::unsupported, message);
         }
     }
-#else
-    constexpr bool khr_surface_maintenance1 = false;
-    constexpr bool ext_surface_maintenance1 = false;
-#endif
 #if !defined(NDEBUG)
     VkLayerProperties layers[max_instance_layers]{};
     uint32 layer_count = 0;
@@ -1796,20 +2057,18 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     if (debug_utils_available) enabled_instance_extensions[enabled_instance_extension_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     if (validation_available) enabled_layers[enabled_layer_count++] = "VK_LAYER_KHRONOS_validation";
 #endif
-#if defined(_WIN32)
     if (presentation)
     {
         if (state->swapchain_color_space_enabled)
             enabled_instance_extensions[enabled_instance_extension_count++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
         enabled_instance_extensions[enabled_instance_extension_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
-        enabled_instance_extensions[enabled_instance_extension_count++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+        enabled_instance_extensions[enabled_instance_extension_count++] = surface_extension;
         enabled_instance_extensions[enabled_instance_extension_count++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
         if (khr_surface_maintenance1)
             enabled_instance_extensions[enabled_instance_extension_count++] = VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
         if (ext_surface_maintenance1)
             enabled_instance_extensions[enabled_instance_extension_count++] = VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
     }
-#endif
 
     const VkApplicationInfo app_info{
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -1864,6 +2123,34 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         if (error != Error::none)
             return fail_device_creation(state, error);
     }
+#elif defined(__linux__)
+    if (presentation)
+    {
+        state->window = window;
+        if (window->wayland_surface)
+        {
+            const VkWaylandSurfaceCreateInfoKHR info{
+                .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                .display = static_cast<wl_display*>(window->display),
+                .surface = static_cast<wl_surface*>(window->wayland_surface),
+            };
+            const PFN_vkCreateWaylandSurfaceKHR create = load_instance_proc<PFN_vkCreateWaylandSurfaceKHR>(state->instance, "vkCreateWaylandSurfaceKHR");
+            if (!create) return fail_device_creation(state, Error::driver_error);
+            error = error_from_vk(create(state->instance, &info, nullptr, &state->surface), "vkCreateWaylandSurfaceKHR");
+        }
+        else
+        {
+            const VkXlibSurfaceCreateInfoKHR info{
+                .sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+                .dpy = static_cast<Display*>(window->display),
+                .window = window->x11_window,
+            };
+            const PFN_vkCreateXlibSurfaceKHR create = load_instance_proc<PFN_vkCreateXlibSurfaceKHR>(state->instance, "vkCreateXlibSurfaceKHR");
+            if (!create) return fail_device_creation(state, Error::driver_error);
+            error = error_from_vk(create(state->instance, &info, nullptr, &state->surface), "vkCreateXlibSurfaceKHR");
+        }
+        if (error != Error::none) return fail_device_creation(state, error);
+    }
 #endif
 
     VkPhysicalDevice physical_devices[max_physical_devices]{};
@@ -1887,7 +2174,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
                 VkPhysicalDeviceProperties properties{};
                 vkGetPhysicalDeviceProperties(physical_device, &properties);
                 append_capability_diagnostic(candidate_diagnostics, properties.deviceName,
-                    {candidate.missing_extensions, candidate.missing_extension_count});
+                    {candidate.missing_extensions, candidate.missing_extension_count},
+                    candidate.missing_extension_count ? "missing required Vulkan extensions:" : candidate.rejection_reason);
             }
             continue;
         }
@@ -1907,6 +2195,9 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     state->physical_device = selected.physical_device;
     state->physical_properties = selected.properties;
     state->heap_properties = selected.heap_properties;
+    state->descriptor_properties = selected.descriptor_properties;
+    state->descriptor_heap = selected.descriptor_heap;
+    state->swapchain_maintenance = selected.swapchain_maintenance;
     state->max_timeline_value_difference = selected.vulkan12_properties.maxTimelineSemaphoreValueDifference;
     state->heap_properties.pNext = nullptr;
     state->memory_properties = selected.memory_properties;
@@ -1916,7 +2207,9 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             state->physical_device, static_cast<Format>(value));
     }
 
-    QueriedFeatures enabled_features(presentation, selected.unified_image_layouts, selected.address_commands);
+    QueriedFeatures enabled_features(state->swapchain_maintenance, selected.unified_image_layouts, selected.address_commands,
+                                     state->descriptor_heap, selected.relative_present);
+    enabled_features.present_timing.presentAtRelativeTime = selected.relative_present;
     state->texture_compression_etc2 = selected.texture_compression_etc2;
     enabled_features.core.features.imageCubeArray = selected.image_cube_array;
     enabled_features.core.features.samplerAnisotropy = VK_TRUE;
@@ -1928,24 +2221,28 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     enabled_features.core.features.textureCompressionETC2 = selected.texture_compression_etc2;
     enabled_features.core.features.fragmentStoresAndAtomics = VK_TRUE;
     enabled_features.core.features.vertexPipelineStoresAndAtomics = VK_TRUE;
-    enabled_features.core.features.shaderStorageImageReadWithoutFormat = VK_TRUE;
-    enabled_features.core.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     enabled_features.core.features.multiDrawIndirect = VK_TRUE;
     enabled_features.core.features.drawIndirectFirstInstance = VK_TRUE;
     enabled_features.vulkan11.storageBuffer16BitAccess = VK_TRUE;
-    enabled_features.vulkan11.storagePushConstant16 = VK_TRUE;
+    enabled_features.vulkan11.uniformAndStorageBuffer16BitAccess = selected.uniform_buffer16;
     enabled_features.vulkan11.storageInputOutput16 = selected.storage_input_output16;
+    enabled_features.vulkan11.storagePushConstant16 = selected.storage_push_constant16;
     enabled_features.vulkan11.shaderDrawParameters = VK_TRUE;
     enabled_features.vulkan12.shaderFloat16 = VK_TRUE;
     enabled_features.vulkan12.scalarBlockLayout = VK_TRUE;
     enabled_features.vulkan12.timelineSemaphore = VK_TRUE;
     enabled_features.vulkan12.hostQueryReset = selected.timestamps[0] || selected.timestamps[1] || selected.timestamps[2];
     enabled_features.vulkan12.bufferDeviceAddress = VK_TRUE;
+    enabled_features.vulkan12.runtimeDescriptorArray = !selected.descriptor_heap;
+    enabled_features.vulkan12.shaderSampledImageArrayNonUniformIndexing = !selected.descriptor_heap;
+    enabled_features.vulkan12.shaderStorageImageArrayNonUniformIndexing = !selected.descriptor_heap;
+    enabled_features.vulkan12.descriptorBindingVariableDescriptorCount = !state->descriptor_heap;
     enabled_features.vulkan13.synchronization2 = VK_TRUE;
     enabled_features.vulkan13.dynamicRendering = VK_TRUE;
     enabled_features.vulkan13.maintenance4 = VK_TRUE;
     enabled_features.vulkan14.maintenance5 = VK_TRUE;
     enabled_features.descriptor_heap.descriptorHeap = VK_TRUE;
+    enabled_features.descriptor_buffer.descriptorBuffer = VK_TRUE;
     enabled_features.address_commands.deviceAddressCommands = selected.address_commands;
     enabled_features.untyped_pointers.shaderUntypedPointers = VK_TRUE;
     enabled_features.unified_image_layouts.unifiedImageLayouts = selected.unified_image_layouts ? VK_TRUE : VK_FALSE;
@@ -1978,25 +2275,30 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         };
         first_queue += queue_counts[type];
     }
-    const char* enabled_device_extensions[7]{};
+    const char* enabled_device_extensions[10]{};
     uint32 enabled_device_extension_count = 0;
-    enabled_device_extensions[enabled_device_extension_count++] = VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME;
+    enabled_device_extensions[enabled_device_extension_count++] = state->descriptor_heap
+        ? VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME : VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME;
     if (selected.address_commands) enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_DEVICE_ADDRESS_COMMANDS_EXTENSION_NAME;
-    enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME;
+    if (state->descriptor_heap) enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME;
     if (selected.unified_image_layouts)
     {
         enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME;
     }
     enabled_device_extensions[enabled_device_extension_count++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
-#if defined(_WIN32)
     if (presentation)
     {
         enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-        enabled_device_extensions[enabled_device_extension_count++] = selected.khr_swapchain_maintenance1
-            ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME
-            : VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+        if (selected.relative_present)
+        {
+            enabled_device_extensions[enabled_device_extension_count++] = VK_EXT_PRESENT_TIMING_EXTENSION_NAME;
+            enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_PRESENT_ID_2_EXTENSION_NAME;
+            enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+        }
+        if (state->swapchain_maintenance)
+            enabled_device_extensions[enabled_device_extension_count++] = selected.khr_swapchain_maintenance1
+                ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME : VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
     }
-#endif
     const VkDeviceCreateInfo device_info{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &enabled_features.core,
@@ -2010,6 +2312,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     if (error != Error::none)
         return fail_device_creation(state, error);
     first_queue = 0;
+    if (selected.relative_present)
+        state->get_time_domains = load_device_proc<PFN_vkGetSwapchainTimeDomainPropertiesEXT>(state->device, "vkGetSwapchainTimeDomainPropertiesEXT");
     for (uint32 type = 0; type < queue_type_count; ++type)
     {
         for (uint32 index = 0; index < queue_counts[type]; ++index)
@@ -2017,24 +2321,41 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             detail::Queue& queue = state->queues[first_queue++];
             queue.family_index = selected.queue_families[type];
             queue.timestamps = selected.timestamps[type];
+            queue.flags = selected.queue_flags[type];
             vkGetDeviceQueue(state->device, queue.family_index, index, &queue.queue);
         }
     }
     if (!supports_gpu_heap_memory(*state) || !select_texture_memory_type(*state))
         return fail_device_creation(state, Error::unsupported);
 
-    state->fn.write_sampler_descriptors = load_device_proc<PFN_vkWriteSamplerDescriptorsEXT>(state->device, "vkWriteSamplerDescriptorsEXT");
-    state->fn.write_resource_descriptors = load_device_proc<PFN_vkWriteResourceDescriptorsEXT>(state->device, "vkWriteResourceDescriptorsEXT");
-    state->fn.cmd_bind_sampler_heap = load_device_proc<PFN_vkCmdBindSamplerHeapEXT>(state->device, "vkCmdBindSamplerHeapEXT");
-    state->fn.cmd_bind_texture_heap = load_device_proc<PFN_vkCmdBindResourceHeapEXT>(state->device, "vkCmdBindResourceHeapEXT");
-    state->fn.cmd_push_data = load_device_proc<PFN_vkCmdPushDataEXT>(state->device, "vkCmdPushDataEXT");
-    state->fn.cmd_draw_mesh_tasks = load_device_proc<PFN_vkCmdDrawMeshTasksEXT>(state->device, "vkCmdDrawMeshTasksEXT");
-    if (!state->fn.write_sampler_descriptors || !state->fn.write_resource_descriptors ||
-        !state->fn.cmd_bind_sampler_heap || !state->fn.cmd_bind_texture_heap ||
-        !state->fn.cmd_push_data || !state->fn.cmd_draw_mesh_tasks)
+    if (state->descriptor_heap)
     {
-        return fail_device_creation(state, Error::driver_error, "The graphics driver did not provide the required Vulkan command entry points.");
+        state->fn.write_sampler_descriptors = load_device_proc<PFN_vkWriteSamplerDescriptorsEXT>(state->device, "vkWriteSamplerDescriptorsEXT");
+        state->fn.write_resource_descriptors = load_device_proc<PFN_vkWriteResourceDescriptorsEXT>(state->device, "vkWriteResourceDescriptorsEXT");
+        state->fn.cmd_bind_sampler_heap = load_device_proc<PFN_vkCmdBindSamplerHeapEXT>(state->device, "vkCmdBindSamplerHeapEXT");
+        state->fn.cmd_bind_texture_heap = load_device_proc<PFN_vkCmdBindResourceHeapEXT>(state->device, "vkCmdBindResourceHeapEXT");
+        state->fn.cmd_push_data = load_device_proc<PFN_vkCmdPushDataEXT>(state->device, "vkCmdPushDataEXT");
+        if (!state->fn.write_sampler_descriptors || !state->fn.write_resource_descriptors ||
+            !state->fn.cmd_bind_sampler_heap || !state->fn.cmd_bind_texture_heap ||
+            !state->fn.cmd_push_data)
+        {
+            return fail_device_creation(state, Error::driver_error, "The graphics driver did not provide the required Vulkan command entry points.");
+        }
     }
+    else
+    {
+        state->fn.get_descriptor = load_device_proc<PFN_vkGetDescriptorEXT>(state->device, "vkGetDescriptorEXT");
+        state->fn.get_descriptor_offset = load_device_proc<PFN_vkGetDescriptorSetLayoutBindingOffsetEXT>(state->device, "vkGetDescriptorSetLayoutBindingOffsetEXT");
+        state->fn.cmd_bind_descriptor_buffers = load_device_proc<PFN_vkCmdBindDescriptorBuffersEXT>(state->device, "vkCmdBindDescriptorBuffersEXT");
+        state->fn.cmd_set_descriptor_offsets = load_device_proc<PFN_vkCmdSetDescriptorBufferOffsetsEXT>(state->device, "vkCmdSetDescriptorBufferOffsetsEXT");
+        if (!state->fn.get_descriptor || !state->fn.get_descriptor_offset ||
+            !state->fn.cmd_bind_descriptor_buffers || !state->fn.cmd_set_descriptor_offsets)
+            return fail_device_creation(state, Error::driver_error, "The graphics driver did not provide the Vulkan descriptor buffer commands.");
+    }
+    state->fn.cmd_draw_mesh_tasks = load_device_proc<PFN_vkCmdDrawMeshTasksEXT>(state->device, "vkCmdDrawMeshTasksEXT");
+    if (!state->fn.cmd_draw_mesh_tasks) return fail_device_creation(state, Error::driver_error, "The graphics driver did not provide vkCmdDrawMeshTasksEXT.");
+    error = create_descriptor_bindings(*state);
+    if (error != Error::none) return fail_device_creation(state, error);
     if (selected.address_commands)
     {
         state->fn.cmd_bind_index_buffer = load_device_proc<PFN_vkCmdBindIndexBuffer3KHR>(state->device, "vkCmdBindIndexBuffer3KHR");
@@ -2088,7 +2409,9 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         .compute_queue_count = queue_counts[1],
         .copy_queue_count = queue_counts[2],
         .copy_texture_granularity = selected.copy_texture_granularity,
-        .max_push_data_size = state->heap_properties.maxPushDataSize,
+        .max_push_data_size = state->descriptor_heap ? state->heap_properties.maxPushDataSize : state->physical_properties.limits.maxPushConstantsSize,
+        .root_alignment = state->descriptor_heap && selected.properties.limits.minUniformBufferOffsetAlignment > gpu_allocation_alignment
+            ? selected.properties.limits.minUniformBufferOffsetAlignment : gpu_allocation_alignment,
         .texture_heap_alignment = state->texture_heap_alignment,
         .timestamp_period_ns = selected.properties.limits.timestampPeriod,
         .sub_texel_precision_bits = selected.properties.limits.subTexelPrecisionBits,
@@ -2096,12 +2419,16 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         .texture_compression_astc = selected.texture_compression_astc,
         .storage_input_output16 = selected.storage_input_output16,
         .indirect_mesh_draw = true,
+        .storage_push_constant16 = selected.storage_push_constant16,
+        .storage_root16 = !selected.descriptor_heap || selected.uniform_buffer16,
+        .descriptor_buffer_fallback = !selected.descriptor_heap,
     };
     if (presentation)
     {
         state->swapchain = new Swapchain;
         state->swapchain->state = state;
         state->swapchain->format = desc.swapchain_format;
+        state->swapchain->present_mode = present_mode(*state, desc.vsync);
         state->swapchain->color_space = desc.swapchain_color_space == ColorSpace::extended_srgb_linear
             ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
         error = recreate_swapchain(*state->swapchain);
@@ -2179,6 +2506,7 @@ void write_timestamp(CommandBuffer* commands, uint64* cpu_destination, Stage sta
     if (!commands->timestamp_pool) return;
     assert(commands->timestamp_count < commands->state->timestamp_query_count);
     assert(cpu_destination);
+    flush_barriers(commands);
     commands->timestamp_destinations[commands->timestamp_count] = cpu_destination;
     vkCmdWriteTimestamp2(commands->command_buffer, to_vk(stage), commands->timestamp_pool, commands->timestamp_count++);
 }
@@ -2216,6 +2544,25 @@ void retire_swapchain_handle(Swapchain& swapchain) noexcept
         return;
     }
 
+    if (!device->swapchain_maintenance)
+    {
+        // Core WSI has no present-completion fence. Restrict the conventional idle wait to retirement.
+        assert_vk(vkQueueWaitIdle(device->queues[0].queue));
+        device->drain_contexts();
+        for (uint32 index = 0; index < swapchain.image_count; ++index)
+        {
+            vkDestroyImageView(device->device, swapchain.render_views[index].view, nullptr);
+            vkDestroySemaphore(device->device, swapchain.rendered[index], nullptr);
+            swapchain.render_views[index] = {};
+            swapchain.rendered[index] = VK_NULL_HANDLE;
+            swapchain.images[index] = VK_NULL_HANDLE;
+            swapchain.initialized[index] = false;
+        }
+        vkDestroySwapchainKHR(device->device, swapchain.handle, nullptr);
+        swapchain.handle = VK_NULL_HANDLE;
+        swapchain.image_count = swapchain.width = swapchain.height = 0;
+        return;
+    }
     device->poll_present_contexts();
     detail::RetiredSwapchain retired{
         .handle = swapchain.handle,
@@ -2293,6 +2640,24 @@ VkCompositeAlphaFlagBitsKHR choose_composite_alpha(VkCompositeAlphaFlagsKHR supp
     return static_cast<VkCompositeAlphaFlagBitsKHR>(0);
 }
 
+VkExtent2D drawable_extent([[maybe_unused]] const Device& device, const VkSurfaceCapabilitiesKHR& caps) noexcept
+{
+#if defined(__linux__)
+    if (caps.currentExtent.width == UINT_MAX)
+    {
+        // Wayland lets the client select the buffer size. Preserve zero while the drawable is suspended.
+        uint32x2 pixels = device.window->extent;
+        if (!pixels.x || !pixels.y) return {};
+        if (pixels.x < caps.minImageExtent.width) pixels.x = caps.minImageExtent.width;
+        if (pixels.y < caps.minImageExtent.height) pixels.y = caps.minImageExtent.height;
+        if (pixels.x > caps.maxImageExtent.width) pixels.x = caps.maxImageExtent.width;
+        if (pixels.y > caps.maxImageExtent.height) pixels.y = caps.maxImageExtent.height;
+        return {.width = pixels.x, .height = pixels.y};
+    }
+#endif
+    return caps.currentExtent;
+}
+
 [[nodiscard]] bool swapchain_surface_configuration_changed(const Swapchain& swapchain) noexcept
 {
     VkSurfaceCapabilitiesKHR capabilities{};
@@ -2300,7 +2665,7 @@ VkCompositeAlphaFlagBitsKHR choose_composite_alpha(VkCompositeAlphaFlagsKHR supp
         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     require_error(error, "Display surface query");
 
-    const VkExtent2D extent = capabilities.currentExtent;
+    const VkExtent2D extent = drawable_extent(*swapchain.state, capabilities);
     const uint32 variable_extent = UINT_MAX;
     return extent.width == variable_extent ||
            extent.height == variable_extent ||
@@ -2314,17 +2679,30 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
 {
     Device& device = *swapchain.state;
     assert(!swapchain.acquired && !device.acquired_swapchain);
+    if (swapchain.present_mode != VK_PRESENT_MODE_FIFO_KHR)
+    {
+        VkPresentModeKHR modes[max_present_modes]{};
+        uint32 count = max_present_modes;
+        const Error error = error_from_vk(vkGetPhysicalDeviceSurfacePresentModesKHR(device.physical_device, device.surface, &count, modes),
+            "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        if (error != Error::none) return error;
+        bool supported = false;
+        for (uint32 i = 0; i < count; ++i) supported |= modes[i] == swapchain.present_mode;
+        if (!supported) return Error::unsupported;
+    }
     const VkSurfacePresentModeKHR present_mode_info{
         .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR,
-        .presentMode = swapchain_present_mode,
+        .presentMode = swapchain.present_mode,
     };
     const VkPhysicalDeviceSurfaceInfo2KHR surface_info{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
-        .pNext = &present_mode_info,
+        .pNext = device.swapchain_maintenance ? &present_mode_info : nullptr,
         .surface = device.surface,
     };
+    VkPresentTimingSurfaceCapabilitiesEXT timing_caps{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
     VkSurfaceCapabilities2KHR capabilities_info{
         .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+        .pNext = device.get_time_domains && swapchain.present_mode == VK_PRESENT_MODE_FIFO_KHR ? &timing_caps : nullptr,
     };
     Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilities2KHR(device.physical_device, &surface_info, &capabilities_info),
         "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
@@ -2332,7 +2710,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
         return error;
     const VkSurfaceCapabilitiesKHR& capabilities = capabilities_info.surfaceCapabilities;
 
-    const VkExtent2D extent = capabilities.currentExtent;
+    const VkExtent2D extent = drawable_extent(device, capabilities);
     if (extent.width == UINT_MAX)
         return Error::unsupported;
     if ((capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0)
@@ -2391,11 +2769,12 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
     const VkSwapchainPresentModesCreateInfoKHR present_modes_info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR,
         .presentModeCount = 1,
-        .pPresentModes = &swapchain_present_mode,
+        .pPresentModes = &swapchain.present_mode,
     };
     const VkSwapchainCreateInfoKHR create_info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-        .pNext = &present_modes_info,
+        .pNext = device.swapchain_maintenance ? &present_modes_info : nullptr,
+        .flags = timing_caps.presentAtRelativeTimeSupported ? VkSwapchainCreateFlagsKHR(VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) : 0u,
         .surface = device.surface,
         .minImageCount = requested_image_count,
         .imageFormat = requested_format,
@@ -2408,7 +2787,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
         .pQueueFamilyIndices = device.queue_families,
         .preTransform = capabilities.currentTransform,
         .compositeAlpha = composite_alpha,
-        .presentMode = swapchain_present_mode,
+        .presentMode = swapchain.present_mode,
         .clipped = VK_TRUE,
         .oldSwapchain = old_handle,
     };
@@ -2464,17 +2843,48 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
         }
     }
 
+    VkSemaphore rendered[max_swapchain_images]{};
+    if (!device.swapchain_maintenance)
+    {
+        const VkSemaphoreCreateInfo semaphore_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (uint32 index = 0; index < image_count; ++index)
+        {
+            result = vkCreateSemaphore(device.device, &semaphore_info, nullptr, &rendered[index]);
+            if (result != VK_SUCCESS)
+            {
+                for (uint32 created = 0; created < index; ++created) vkDestroySemaphore(device.device, rendered[created], nullptr);
+                for (uint32 image = 0; image < image_count; ++image) vkDestroyImageView(device.device, views[image], nullptr);
+                vkDestroySwapchainKHR(device.device, new_handle, nullptr);
+                retire_swapchain_handle(swapchain);
+                return error_from_vk(result, "vkCreateSemaphore (swapchain image)");
+            }
+        }
+    }
     retire_swapchain_handle(swapchain);
     swapchain.handle = new_handle;
+    swapchain.relative_present = false;
+    if (timing_caps.presentAtRelativeTimeSupported)
+    {
+        // Relative durations need no clock conversion, but Vulkan still requires a domain ID returned for this swapchain.
+        VkTimeDomainKHR domain{};
+        VkSwapchainTimeDomainPropertiesEXT domains{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT,
+            .timeDomainCount = 1, .pTimeDomains = &domain, .pTimeDomainIds = &swapchain.time_domain_id};
+        const VkResult domain_result = device.get_time_domains(device.device, new_handle, &domains, nullptr);
+        swapchain.relative_present = (domain_result == VK_SUCCESS || domain_result == VK_INCOMPLETE) && domains.timeDomainCount == 1;
+    }
     swapchain.image_count = image_count;
     swapchain.width = extent.width;
     swapchain.height = extent.height;
+#if defined(__linux__)
+    device.requested_extent = device.window->extent;
+#endif
     swapchain.transform = capabilities.currentTransform;
     swapchain.composite_alpha = composite_alpha;
     swapchain.recreate_required = false;
     for (uint32 index = 0; index < image_count; ++index)
     {
         swapchain.images[index] = images[index];
+        swapchain.rendered[index] = rendered[index];
         swapchain.render_views[index] = {
             .state = &device,
             .view = views[index],
@@ -2516,6 +2926,30 @@ Error set_swapchain_format(Device* device, Format format, ColorSpace color_space
     return error;
 }
 
+Error set_swapchain_vsync(Device* device, bool enabled) noexcept
+{
+    assert(device && !device->acquired_swapchain);
+    if (!device->swapchain) return Error::unsupported;
+    Swapchain& swapchain = *device->swapchain;
+    const VkPresentModeKHR requested = present_mode(*device, enabled);
+    if (swapchain.present_mode == requested) return Error::none;
+    const VkPresentModeKHR previous = swapchain.present_mode;
+    swapchain.present_mode = requested;
+    const Error error = recreate_swapchain(swapchain);
+    if (error != Error::none)
+    {
+        swapchain.present_mode = previous;
+        if (!swapchain.handle) require_error(recreate_swapchain(swapchain), "Swapchain recreation");
+    }
+    return error;
+}
+
+bool set_present_interval(Device* device, uint64 nanoseconds) noexcept
+{
+    device->present_interval_ns = nanoseconds;
+    return device->swapchain && device->swapchain->handle && device->swapchain->relative_present;
+}
+
 uint32x2 get_drawable_extent(Device* device) noexcept
 {
     assert(device && "get_drawable_extent called with a null device");
@@ -2527,7 +2961,7 @@ uint32x2 get_drawable_extent(Device* device) noexcept
     const Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device->physical_device, device->surface, &capabilities),
         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     if (error != Error::none) return {};
-    const VkExtent2D extent = capabilities.currentExtent;
+    const VkExtent2D extent = drawable_extent(*device, capabilities);
     if (extent.width == UINT_MAX || extent.height == UINT_MAX)
     {
         if (error_callback) error_callback("The display surface does not provide a fixed drawable extent.", false);
@@ -2554,6 +2988,11 @@ SwapchainFrame acquire(CommandBuffer* commands) noexcept
 
     Swapchain* swapchain = device->swapchain;
     detail::PresentContext* present_context = nullptr;
+#if defined(__linux__)
+    // Neither compositor has to invalidate the old swapchain on resize.
+    if (device->window->extent.x != device->requested_extent.x || device->window->extent.y != device->requested_extent.y)
+        swapchain->recreate_required = true;
+#endif
 
     for (;;)
     {
@@ -2597,9 +3036,10 @@ SwapchainFrame acquire(CommandBuffer* commands) noexcept
         device->acquired_swapchain = swapchain;
         const VkImageMemoryBarrier2 barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
-            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            // Chain the layout transition after the color-output acquisition wait.
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
             .oldLayout = swapchain->initialized[image_index] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2611,7 +3051,7 @@ SwapchainFrame acquire(CommandBuffer* commands) noexcept
                 .layerCount = 1,
             },
         };
-        record_image_barriers(commands->command_buffer, {&barrier, 1});
+        commands->acquire_barrier = barrier;
         commands->swapchain = swapchain;
         swapchain->transition_commands = commands;
         return {
@@ -2653,17 +3093,20 @@ void prepare_texture(Device& device, const TextureDesc& desc, PreparedTexture& o
     const VkFormat format = to_vk(desc.format);
     const VkFormatFeatureFlags2 sampled_features = required_format_features(TextureUsage::sampled);
     const VkFormatFeatureFlags2 storage_features = required_format_features(TextureUsage::storage);
+    const VkFormatFeatureFlags2 color_features = required_format_features(TextureUsage::color_attachment);
     uint32 view_format_count = 1;
     output.view_formats[0] = format;
-    for (uint32 value = 0; desc.mutable_format && value < format_count; ++value)
+    for (uint32 value = 0; (desc.mutable_format || desc.srgb_views) && value < format_count; ++value)
     {
         const Format view_format = static_cast<Format>(value);
-        if (view_format == desc.format || !compatible_view_formats(desc.format, view_format))
+        if ((!desc.mutable_format && view_format != srgb_view_pair(desc.format))
+            || view_format == desc.format || !compatible_view_formats(desc.format, view_format))
             continue;
         const VkFormatFeatureFlags2 view_features = device.format_features[value];
         const bool sampled = has_flag(desc.usage, TextureUsage::sampled) && (view_features & sampled_features) == sampled_features;
         const bool storage = has_flag(desc.usage, TextureUsage::storage) && (view_features & storage_features) == storage_features;
-        if (!sampled && !storage)
+        const bool color = has_flag(desc.usage, TextureUsage::color_attachment) && (view_features & color_features) == color_features;
+        if (!sampled && !storage && !color)
             continue;
         assert(view_format_count < format_count);
         output.view_formats[view_format_count++] = to_vk(view_format);
@@ -2783,6 +3226,8 @@ void destroy_texture(Texture* texture) noexcept
 void initialize_texture(CommandBuffer* commands, Texture* texture) noexcept
 {
     assert(commands && texture && commands->state == texture->state);
+    // Metadata initialization can access aliased storage and must follow the caller's memory dependency.
+    flush_barriers(commands);
     const VkImageMemoryBarrier2 image_barrier{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         // Join the caller's dependency without making unrelated image writes available again.
@@ -2816,11 +3261,17 @@ RenderView* create_render_view(Texture* texture, const RenderViewDesc& desc) noe
         .width = width,
         .height = height,
     };
+    const VkImageViewUsageCreateInfo view_usage{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+        .usage = VkImageUsageFlags(image_aspects(texture->format) == VK_IMAGE_ASPECT_COLOR_BIT
+            ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT),
+    };
     const VkImageViewCreateInfo view_info{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .pNext = &view_usage,
         .image = texture->image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = to_vk(texture->format),
+        .format = to_vk(desc.format == Format::undefined ? texture->format : desc.format),
         .subresourceRange = {
             .aspectMask = image_aspects(texture->format),
             .baseMipLevel = desc.mip_level,
@@ -2845,27 +3296,97 @@ void destroy_render_view(RenderView* render_view) noexcept
     delete render_view;
 }
 
+namespace
+{
+void release_descriptor_object(Device& device, DescriptorObject* object) noexcept
+{
+    if (!object) return;
+#if defined(_MSC_VER) && !defined(__clang__)
+    if (_InterlockedDecrement(reinterpret_cast<volatile long*>(&object->references))) return;
+#else
+    if (__atomic_sub_fetch(&object->references, 1, __ATOMIC_ACQ_REL)) return;
+#endif
+    if (object->view) vkDestroyImageView(device.device, object->view, nullptr);
+    if (object->sampler) vkDestroySampler(device.device, object->sampler, nullptr);
+    delete object;
+}
+
+void copy_descriptor_objects(Device& device, Span<DescriptorObject*> source, Span<DescriptorObject*> destination) noexcept
+{
+    for (size_t index = 0; index < source.size; ++index)
+    {
+        DescriptorObject* object = source.data[index];
+        if (!object) continue;
+#if defined(_MSC_VER) && !defined(__clang__)
+        _InterlockedIncrement(reinterpret_cast<volatile long*>(&object->references));
+#else
+        __atomic_add_fetch(&object->references, 1, __ATOMIC_RELAXED);
+#endif
+    }
+    for (size_t index = 0; index < destination.size; ++index) release_descriptor_object(device, destination.data[index]);
+    memmove(destination.data, source.data, source.size * sizeof(DescriptorObject*));
+}
+
+void upload_texture_descriptors(TextureDescriptorHeap& heap, uint32 index, uint32 count) noexcept
+{
+    const Device& device = *heap.state;
+    const uint64 stride = device.heap_properties.imageDescriptorSize;
+    if (device.descriptor_heap)
+    {
+        memcpy(heap.storage.range.cpu + uint64(index) * stride, heap.descriptors + uint64(index) * stride, size_t(count * stride));
+        return;
+    }
+    const uint64 sampled_size = device.descriptor_properties.sampledImageDescriptorSize;
+    const uint64 storage_size = device.descriptor_properties.storageImageDescriptorSize;
+    for (uint32 slot = index; slot < index + count; ++slot)
+    {
+        memcpy(heap.storage.range.cpu + device.descriptor_offsets[0] + slot * sampled_size, heap.descriptors + slot * stride, size_t(sampled_size));
+        memcpy(heap.storage.range.cpu + heap.storage_offset + device.descriptor_offsets[1] + slot * storage_size,
+               heap.descriptors + slot * stride + sampled_size, size_t(storage_size));
+    }
+}
+}
+
 TextureDescriptorHeap* create_texture_descriptor_heap(Device* device, uint32 capacity) noexcept
 {
     assert(device && capacity);
+    VkDeviceSize storage_offset = 0;
+    VkDeviceSize size = uint64(capacity) * device->heap_properties.imageDescriptorSize;
+    if (!device->descriptor_heap)
+    {
+        storage_offset = align_up(device->descriptor_offsets[0] + uint64(capacity) * device->descriptor_properties.sampledImageDescriptorSize,
+                                  device->descriptor_properties.descriptorBufferOffsetAlignment);
+        size = storage_offset + device->descriptor_offsets[1] + uint64(capacity) * device->descriptor_properties.storageImageDescriptorSize;
+        if (capacity > device->descriptor_counts[0] || capacity > device->descriptor_counts[1] ||
+            size > device->descriptor_properties.maxResourceDescriptorBufferRange)
+        {
+            if (error_callback) error_callback("Texture descriptor capacity exceeds the device's descriptor buffer limits.", false);
+            return nullptr;
+        }
+    }
     TextureDescriptorHeap* heap = new TextureDescriptorHeap{
         .state = device,
-        .storage = device->allocate_descriptor_heap(uint64(capacity) * device->heap_properties.imageDescriptorSize, DescriptorHeapType::texture),
+        .storage = device->allocate_descriptor_heap(size, DescriptorHeapType::texture),
         .capacity = capacity,
+        .storage_offset = storage_offset,
     };
     if (!heap->storage.owner)
     {
         delete heap;
         return nullptr;
     }
-    heap->descriptors = new byte[uint64(capacity) * device->heap_properties.imageDescriptorSize];
+    heap->descriptors = new byte[uint64(capacity) * device->heap_properties.imageDescriptorSize]{};
+    if (!device->descriptor_heap) heap->objects = new DescriptorObject*[capacity]{};
     return heap;
 }
 
 void destroy_texture_descriptor_heap(TextureDescriptorHeap* heap) noexcept
 {
     if (!heap) return;
+    if (heap->objects)
+        for (uint32 index = 0; index < heap->capacity; ++index) release_descriptor_object(*heap->state, heap->objects[index]);
     destroy_gpu_heap(heap->storage);
+    delete[] heap->objects;
     delete[] heap->descriptors;
     delete heap;
 }
@@ -2873,9 +3394,15 @@ void destroy_texture_descriptor_heap(TextureDescriptorHeap* heap) noexcept
 SamplerDescriptorHeap* create_sampler_descriptor_heap(Device* device, uint32 capacity) noexcept
 {
     assert(device && capacity);
+    const VkDeviceSize size = uint64(capacity) * device->heap_properties.samplerDescriptorSize + device->descriptor_offsets[2];
+    if (!device->descriptor_heap && (capacity > device->descriptor_counts[2] || size > device->descriptor_properties.maxSamplerDescriptorBufferRange))
+    {
+        if (error_callback) error_callback("Sampler descriptor capacity exceeds the device's descriptor buffer limits.", false);
+        return nullptr;
+    }
     SamplerDescriptorHeap* heap = new SamplerDescriptorHeap{
         .state = device,
-        .storage = device->allocate_descriptor_heap(uint64(capacity) * device->heap_properties.samplerDescriptorSize, DescriptorHeapType::sampler),
+        .storage = device->allocate_descriptor_heap(size, DescriptorHeapType::sampler),
         .capacity = capacity,
     };
     if (!heap->storage.owner)
@@ -2884,13 +3411,17 @@ SamplerDescriptorHeap* create_sampler_descriptor_heap(Device* device, uint32 cap
         return nullptr;
     }
     heap->descriptors = new byte[uint64(capacity) * device->heap_properties.samplerDescriptorSize];
+    if (!device->descriptor_heap) heap->objects = new DescriptorObject*[capacity]{};
     return heap;
 }
 
 void destroy_sampler_descriptor_heap(SamplerDescriptorHeap* heap) noexcept
 {
     if (!heap) return;
+    if (heap->objects)
+        for (uint32 index = 0; index < heap->capacity; ++index) release_descriptor_object(*heap->state, heap->objects[index]);
     destroy_gpu_heap(heap->storage);
+    delete[] heap->objects;
     delete[] heap->descriptors;
     delete heap;
 }
@@ -2902,11 +3433,11 @@ void copy_texture_descriptors(const TextureDescriptorHeap* source, uint32 source
     assert(source_index <= source->capacity && count <= source->capacity - source_index);
     assert(destination_index <= destination->capacity && count <= destination->capacity - destination_index);
     if (!count || (source == destination && source_index == destination_index)) return;
+    if (source->objects) copy_descriptor_objects(*source->state, {source->objects + source_index, count}, {destination->objects + destination_index, count});
     const uint64 stride = source->state->heap_properties.imageDescriptorSize;
     memmove(destination->descriptors + uint64(destination_index) * stride,
             source->descriptors + uint64(source_index) * stride, size_t(count * stride));
-    memcpy(destination->storage.range.cpu + uint64(destination_index) * stride,
-           destination->descriptors + uint64(destination_index) * stride, size_t(count * stride));
+    upload_texture_descriptors(*destination, destination_index, count);
 }
 
 void copy_sampler_descriptors(const SamplerDescriptorHeap* source, uint32 source_index, SamplerDescriptorHeap* destination,
@@ -2916,10 +3447,11 @@ void copy_sampler_descriptors(const SamplerDescriptorHeap* source, uint32 source
     assert(source_index <= source->capacity && count <= source->capacity - source_index);
     assert(destination_index <= destination->capacity && count <= destination->capacity - destination_index);
     if (!count || (source == destination && source_index == destination_index)) return;
+    if (source->objects) copy_descriptor_objects(*source->state, {source->objects + source_index, count}, {destination->objects + destination_index, count});
     const uint64 stride = source->state->heap_properties.samplerDescriptorSize;
     memmove(destination->descriptors + uint64(destination_index) * stride,
             source->descriptors + uint64(source_index) * stride, size_t(count * stride));
-    memcpy(destination->storage.range.cpu + uint64(destination_index) * stride,
+    memcpy(destination->storage.range.cpu + source->state->descriptor_offsets[2] + uint64(destination_index) * stride,
            destination->descriptors + uint64(destination_index) * stride, size_t(count * stride));
 }
 
@@ -2961,6 +3493,27 @@ void write_texture_descriptor(TextureDescriptorHeap* heap, uint32 index, const T
             .layerCount = desc.layer_count == 0 ? VK_REMAINING_ARRAY_LAYERS : desc.layer_count,
         },
     };
+    if (!device->descriptor_heap)
+    {
+        DescriptorObject* object = new DescriptorObject;
+        require_vk(vkCreateImageView(device->device, &view_info, nullptr, &object->view), "vkCreateImageView (descriptor)");
+        const VkDescriptorImageInfo image_info{.imageView = object->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+        const VkDescriptorGetInfoEXT get_info{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            .type = type == TextureDescriptorType::sampled ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .data = {.pSampledImage = &image_info},
+        };
+        const uint64 stride = device->heap_properties.imageDescriptorSize;
+        byte* cache = heap->descriptors + uint64(index) * stride;
+        memset(cache, 0, size_t(stride));
+        device->fn.get_descriptor(device->device, &get_info, type == TextureDescriptorType::sampled
+            ? device->descriptor_properties.sampledImageDescriptorSize : device->descriptor_properties.storageImageDescriptorSize,
+            cache + (type == TextureDescriptorType::sampled ? 0 : device->descriptor_properties.sampledImageDescriptorSize));
+        release_descriptor_object(*device, heap->objects[index]);
+        heap->objects[index] = object;
+        upload_texture_descriptors(*heap, index, 1);
+        return;
+    }
     const VkImageDescriptorInfoEXT image_descriptor{
         .sType = VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT,
         .pView = &view_info,
@@ -3003,6 +3556,22 @@ void write_sampler_descriptor(SamplerDescriptorHeap* heap, uint32 index, const S
         .address = heap->descriptors + uint64(index) * device->heap_properties.samplerDescriptorSize,
         .size = static_cast<size_t>(device->heap_properties.samplerDescriptorSize),
     };
+    if (!device->descriptor_heap)
+    {
+        DescriptorObject* object = new DescriptorObject;
+        require_vk(vkCreateSampler(device->device, &sampler_info, nullptr, &object->sampler), "vkCreateSampler (descriptor)");
+        const VkDescriptorGetInfoEXT get_info{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+            .data = {.pSampler = &object->sampler},
+        };
+        device->fn.get_descriptor(device->device, &get_info, destination.size, destination.address);
+        release_descriptor_object(*device, heap->objects[index]);
+        heap->objects[index] = object;
+        memcpy(heap->storage.range.cpu + device->descriptor_offsets[2] + uint64(index) * device->heap_properties.samplerDescriptorSize,
+               destination.address, destination.size);
+        return;
+    }
     assert_vk(device->fn.write_sampler_descriptors(device->device, 1, &sampler_info, &destination));
     memcpy(heap->storage.range.cpu + uint64(index) * device->heap_properties.samplerDescriptorSize, destination.address, destination.size);
 }
@@ -3025,31 +3594,50 @@ constexpr VkDescriptorSetAndBindingMappingEXT root_mapping{
     .sourceData = {.pushAddressOffset = 0},
 };
 
+ByteSpan shader_code(Device* device, const ShaderStage& stage) noexcept
+{
+    if (!stage.code.size) return {};
+    uint32 magic = 0;
+    if (stage.code.data && stage.code.size >= sizeof(magic)) memcpy(&magic, stage.code.data, sizeof(magic));
+    if (magic == 0x07230203u && device->descriptor_heap) return stage.code;
+    const ByteSpan code = detail::shader_package_code(stage.code, !device->descriptor_heap);
+    if (!code.size && error_callback)
+        error_callback(!device->descriptor_heap && (magic == 0x07230203u || detail::shader_package_code(stage.code, false).size)
+            ? "This device requires descriptor-buffer shaders. Rebuild with NoGraphicsAPI_compile_slang(DESCRIPTOR_BUFFER_FALLBACK) "
+              "or compile_shader.py --descriptor-buffer-fallback."
+            : "Invalid NoGraphicsAPI shader package. Rebuild the shader with the matching NoGraphicsAPI tools.", false);
+    return code;
+}
+
 PSO* create_raster_pso(Device* device, const ShaderStage& first_stage, const ShaderStage& fragment, Span<const ColorTargetDesc> color_targets,
                        Format depth_format, Format stencil_format, const RasterizationState& rasterization_state,
                        bool mesh, const ShaderStage& task = {}) noexcept
 {
     assert(device && "PSO creation called with a null device");
-    assert_spirv(first_stage.code);
-    if (task.code.size) assert_spirv(task.code);
-    if (fragment.code.size) assert_spirv(fragment.code);
+    const ByteSpan first_code = shader_code(device, first_stage);
+    const ByteSpan task_code = shader_code(device, task);
+    const ByteSpan fragment_code = shader_code(device, fragment);
+    if (!first_code.size || (task.code.size && !task_code.size) || (fragment.code.size && !fragment_code.size)) return nullptr;
+    assert_spirv(first_code);
+    if (task_code.size) assert_spirv(task_code);
+    if (fragment_code.size) assert_spirv(fragment_code);
     assert((color_targets.size == 0 || color_targets.data) && color_targets.size <= max_color_attachments &&
            "color targets must fit the wrapper's attachment array");
 
     const VkShaderModuleCreateInfo task_module_info{
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = task.code.size,
-        .pCode = reinterpret_cast<const uint32*>(task.code.data),
+        .codeSize = task_code.size,
+        .pCode = reinterpret_cast<const uint32*>(task_code.data),
     };
     const VkShaderModuleCreateInfo first_stage_module_info{
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = first_stage.code.size,
-        .pCode = reinterpret_cast<const uint32*>(first_stage.code.data),
+        .codeSize = first_code.size,
+        .pCode = reinterpret_cast<const uint32*>(first_code.data),
     };
     const VkShaderModuleCreateInfo fragment_module_info{
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = fragment.code.size,
-        .pCode = reinterpret_cast<const uint32*>(fragment.code.data),
+        .codeSize = fragment_code.size,
+        .pCode = reinterpret_cast<const uint32*>(fragment_code.data),
     };
     const VkShaderDescriptorSetAndBindingMappingInfoEXT mappings[]{
         {.sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT, .pNext = &task_module_info,
@@ -3062,19 +3650,19 @@ PSO* create_raster_pso(Device* device, const ShaderStage& first_stage, const Sha
     const VkPipelineShaderStageCreateInfo stages[]{
         VkPipelineShaderStageCreateInfo{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .pNext = &mappings[0],
+            .pNext = device->descriptor_heap ? static_cast<const void*>(&mappings[0]) : &task_module_info,
             .stage = VK_SHADER_STAGE_TASK_BIT_EXT,
             .pName = task.entry_point,
         },
         VkPipelineShaderStageCreateInfo{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .pNext = &mappings[1],
+            .pNext = device->descriptor_heap ? static_cast<const void*>(&mappings[1]) : &first_stage_module_info,
             .stage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT,
             .pName = first_stage.entry_point,
         },
         VkPipelineShaderStageCreateInfo{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .pNext = &mappings[2],
+            .pNext = device->descriptor_heap ? static_cast<const void*>(&mappings[2]) : &fragment_module_info,
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
             .pName = fragment.entry_point,
         },
@@ -3161,7 +3749,7 @@ PSO* create_raster_pso(Device* device, const ShaderStage& first_stage, const Sha
     const VkPipelineCreateFlags2CreateInfo flags_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
         .pNext = &rendering_info,
-        .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT,
+        .flags = device->descriptor_heap ? VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT : VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT,
     };
     const VkGraphicsPipelineCreateInfo pso_info{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -3176,6 +3764,7 @@ PSO* create_raster_pso(Device* device, const ShaderStage& first_stage, const Sha
         .pDepthStencilState = &depth_stencil,
         .pColorBlendState = &color_blend,
         .pDynamicState = &dynamic_state,
+        .layout = device->pipeline_layout,
         .basePipelineIndex = -1,
     };
     PSO* result = new PSO{
@@ -3207,12 +3796,14 @@ PSO* create_mesh_pso(Device* device, const MeshPSODesc& desc) noexcept
 PSO* create_compute_pso(Device* device, const ShaderStage& compute) noexcept
 {
     assert(device && "create_compute_pso called with a null device");
-    assert_spirv(compute.code);
+    const ByteSpan code = shader_code(device, compute);
+    if (!code.size) return nullptr;
+    assert_spirv(code);
 
     const VkShaderModuleCreateInfo module_info{
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = compute.code.size,
-        .pCode = reinterpret_cast<const uint32*>(compute.code.data),
+        .codeSize = code.size,
+        .pCode = reinterpret_cast<const uint32*>(code.data),
     };
     const VkShaderDescriptorSetAndBindingMappingInfoEXT mapping{
         .sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT,
@@ -3222,18 +3813,19 @@ PSO* create_compute_pso(Device* device, const ShaderStage& compute) noexcept
     };
     const VkPipelineShaderStageCreateInfo stage{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .pNext = &mapping,
+        .pNext = device->descriptor_heap ? static_cast<const void*>(&mapping) : &module_info,
         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
         .pName = compute.entry_point,
     };
     const VkPipelineCreateFlags2CreateInfo flags_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
-        .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT,
+        .flags = device->descriptor_heap ? VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT : VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT,
     };
     const VkComputePipelineCreateInfo pso_info{
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .pNext = &flags_info,
         .stage = stage,
+        .layout = device->pipeline_layout,
         .basePipelineIndex = -1,
     };
     PSO* result = new PSO{
@@ -3256,7 +3848,8 @@ void destroy_pso(PSO* pso) noexcept
 CommandPool* create_command_pool(Device* device, uint32 queue_index) noexcept
 {
     assert(device && queue_index < device->queue_count && "create_command_pool requires an available queue index");
-    CommandPool* pool = new CommandPool{.state = device, .timestamps = device->queues[queue_index].timestamps};
+    CommandPool* pool = new CommandPool{.state = device, .timestamps = device->queues[queue_index].timestamps,
+                                       .queue_flags = device->queues[queue_index].flags};
     const VkCommandPoolCreateInfo pool_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
@@ -3324,7 +3917,7 @@ CommandBuffer* begin_commands(CommandPool* pool) noexcept
     }
     else
     {
-        commands = new CommandBuffer{.state = pool->state, .command_pool = pool->command_pool};
+        commands = new CommandBuffer{.state = pool->state, .command_pool = pool->command_pool, .queue_flags = pool->queue_flags};
         const VkCommandBufferAllocateInfo allocate_info{
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool = pool->command_pool,
@@ -3365,8 +3958,12 @@ CommandBuffer* begin_commands(CommandPool* pool) noexcept
     };
     assert_vk(vkBeginCommandBuffer(commands->command_buffer, &begin_info));
     commands->timestamp_count = 0;
+    commands->pending_barrier = {};
+    commands->acquire_barrier = {};
     commands->submitted = false;
     commands->has_epilogue = false;
+    commands->texture_descriptors = nullptr;
+    commands->sampler_descriptors = nullptr;
     if (commands->timestamp_pool)
         vkResetQueryPool(pool->state->device, commands->timestamp_pool, 0, pool->state->timestamp_query_count);
     return commands;
@@ -3375,6 +3972,7 @@ CommandBuffer* begin_commands(CommandPool* pool) noexcept
 void end_commands(CommandBuffer* commands) noexcept
 {
     assert(commands);
+    flush_barriers(commands);
     VkCommandBuffer command_buffer = commands->command_buffer;
     if (commands->swapchain)
     {
@@ -3422,7 +4020,8 @@ void end_commands(CommandBuffer* commands) noexcept
 namespace
 {
 
-void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore) noexcept
+void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore,
+                     VkFence fence = VK_NULL_HANDLE) noexcept
 {
     detail::Queue* queue = &device->queues[queue_index];
     TimelineSemaphore* completion = desc.completion.semaphore;
@@ -3489,7 +4088,7 @@ void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index,
         queue->wait_submit_infos[desc.waits.size] = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = wait_semaphore,
-            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         };
     }
     VkSemaphoreSubmitInfo signal_infos[3]{
@@ -3524,7 +4123,7 @@ void submit_commands(Device* device, const SubmitDesc& desc, uint32 queue_index,
         .signalSemaphoreInfoCount = signal_count,
         .pSignalSemaphoreInfos = signal_infos,
     };
-    assert_vk(vkQueueSubmit2(queue->queue, 1, &submit_info, VK_NULL_HANDLE));
+    assert_vk(vkQueueSubmit2(queue->queue, 1, &submit_info, fence));
     for (size_t index = 0; index < desc.commands.size; ++index) desc.commands.data[index]->submitted = true;
 }
 
@@ -3559,7 +4158,8 @@ void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
     detail::PresentContext& present_context = *swapchain->present_context;
     assert(!present_context.present_pending && !present_context.swapchain);
     assert_vk(vkResetFences(device->device, 1, &present_context.presented));
-    submit_commands(device, desc, 0, present_context.acquired, present_context.rendered);
+    const VkSemaphore rendered = device->swapchain_maintenance ? present_context.rendered : swapchain->rendered[swapchain->image_index];
+    submit_commands(device, desc, 0, present_context.acquired, rendered, device->swapchain_maintenance ? VK_NULL_HANDLE : present_context.presented);
     swapchain->transition_commands->swapchain = nullptr;
     swapchain->transition_commands = nullptr;
     swapchain->initialized[swapchain->image_index] = true;
@@ -3569,11 +4169,17 @@ void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
         .swapchainCount = 1,
         .pFences = &present_context.presented,
     };
+    const VkPresentTimingInfoEXT timing{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+        .flags = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT | VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT,
+        .targetTime = device->present_interval_ns, .timeDomainId = swapchain->time_domain_id,
+        .targetTimeDomainPresentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT};
+    const VkPresentTimingsInfoEXT timings{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
+        .pNext = device->swapchain_maintenance ? &fence_info : nullptr, .swapchainCount = 1, .pTimingInfos = &timing};
     const VkPresentInfoKHR present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = &fence_info,
+        .pNext = swapchain->relative_present && device->present_interval_ns ? &timings : timings.pNext,
         .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &present_context.rendered,
+        .pWaitSemaphores = &rendered,
         .swapchainCount = 1,
         .pSwapchains = &swapchain->handle,
         .pImageIndices = &swapchain->image_index,
@@ -3735,19 +4341,61 @@ void bind_indices(CommandBuffer* commands, GpuRange indices, IndexType type) noe
 
 void emit_root_pointer(CommandBuffer* commands, const void* root) noexcept
 {
+    flush_barriers(commands);
     if (!root) return;
-    assert((reinterpret_cast<uintptr>(root) & 15u) == 0);
+    assert(reinterpret_cast<uintptr>(root) % commands->state->caps.root_alignment == 0);
+    if (!commands->state->descriptor_heap)
+    {
+        vkCmdPushConstants(commands->command_buffer, commands->state->pipeline_layout, descriptor_stages, 0, sizeof(root), &root);
+        return;
+    }
     const VkPushDataInfoEXT info{
         .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT,
         .data = {.address = &root, .size = sizeof(root)},
     };
     commands->state->fn.cmd_push_data(commands->command_buffer, &info);
 }
+
+void bind_descriptor_buffers(CommandBuffer& commands) noexcept
+{
+    Device& device = *commands.state;
+    VkDescriptorBufferBindingInfoEXT bindings[2]{};
+    uint32 binding_count = 0;
+    if (commands.texture_descriptors)
+        bindings[binding_count++] = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+            .address = reinterpret_cast<uintptr>(commands.texture_descriptors->storage.range.gpu), .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT};
+    const uint32 sampler_binding = binding_count;
+    if (commands.sampler_descriptors)
+        bindings[binding_count++] = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+            .address = reinterpret_cast<uintptr>(commands.sampler_descriptors->storage.range.gpu), .usage = VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT};
+    device.fn.cmd_bind_descriptor_buffers(commands.command_buffer, binding_count, bindings);
+    for (VkPipelineBindPoint point : {VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_BIND_POINT_COMPUTE})
+    {
+        if (!(commands.queue_flags & (point == VK_PIPELINE_BIND_POINT_GRAPHICS ? VK_QUEUE_GRAPHICS_BIT : VK_QUEUE_COMPUTE_BIT))) continue;
+        if (commands.texture_descriptors)
+        {
+            const uint32 indices[]{0, 0};
+            const VkDeviceSize offsets[]{0, commands.texture_descriptors->storage_offset};
+            device.fn.cmd_set_descriptor_offsets(commands.command_buffer, point, device.pipeline_layout, 1, 2, indices, offsets);
+        }
+        if (commands.sampler_descriptors)
+        {
+            const VkDeviceSize offset = 0;
+            device.fn.cmd_set_descriptor_offsets(commands.command_buffer, point, device.pipeline_layout, 3, 1, &sampler_binding, &offset);
+        }
+    }
+}
 }
 
 void set_texture_descriptor_heap(CommandBuffer* commands, TextureDescriptorHeap* heap) noexcept
 {
     assert(commands && heap && commands->state == heap->state);
+    if (!commands->state->descriptor_heap)
+    {
+        commands->texture_descriptors = heap;
+        bind_descriptor_buffers(*commands);
+        return;
+    }
     const VkPhysicalDeviceDescriptorHeapPropertiesEXT& properties = commands->state->heap_properties;
     VkBindHeapInfoEXT bind_info{};
     make_heap_bind_info(
@@ -3763,6 +4411,12 @@ void set_texture_descriptor_heap(CommandBuffer* commands, TextureDescriptorHeap*
 void set_sampler_descriptor_heap(CommandBuffer* commands, SamplerDescriptorHeap* heap) noexcept
 {
     assert(commands && heap && commands->state == heap->state);
+    if (!commands->state->descriptor_heap)
+    {
+        commands->sampler_descriptors = heap;
+        bind_descriptor_buffers(*commands);
+        return;
+    }
     const VkPhysicalDeviceDescriptorHeapPropertiesEXT& properties = commands->state->heap_properties;
     VkBindHeapInfoEXT bind_info{};
     make_heap_bind_info(gpu_range(heap->storage), properties.samplerDescriptorAlignment, properties.minSamplerHeapReservedRange, bind_info);
@@ -3822,6 +4476,7 @@ void set_depth_stencil(CommandBuffer* commands, const DepthStencilState& state) 
 void begin_render_pass(CommandBuffer* commands, const RenderingDesc& desc, RenderingFlags flags) noexcept
 {
     assert(commands && (desc.colors.size == 0 || desc.colors.data) && desc.colors.size <= max_color_attachments);
+    flush_barriers(commands);
     const RenderView* area_view = desc.colors.size ? desc.colors.data[0].render_view
                                                   : (desc.depth.render_view ? desc.depth.render_view : desc.stencil.render_view);
     assert(area_view && "begin_render_pass requires an attachment to determine the render area");
@@ -3891,6 +4546,7 @@ void begin_render_pass(CommandBuffer* commands, const RenderingDesc& desc, Rende
 void end_render_pass(CommandBuffer* commands) noexcept
 {
     assert(commands);
+    flush_barriers(commands);
     vkCmdEndRendering(commands->command_buffer);
 }
 
@@ -4025,6 +4681,7 @@ void draw_meshlets_indirect(CommandBuffer* commands, const void* root, GpuRange 
 void copy_memory(CommandBuffer* commands, GpuRange source, GpuRange destination) noexcept
 {
     assert(commands && commands->state);
+    flush_barriers(commands);
     if (commands->state->buffer_map)
     {
         uint64 source_offset;
@@ -4071,6 +4728,7 @@ void copy_memory(CommandBuffer* commands, GpuRange source, GpuRange destination)
 void copy_memory_to_texture(CommandBuffer* commands, GpuRange source, Texture* destination, const TextureCopyDesc& copy) noexcept
 {
     assert(commands && commands->state && destination);
+    flush_barriers(commands);
     const VkDeviceMemoryImageCopyKHR region = make_texture_copy_region(*destination, copy, source);
     if (commands->state->buffer_map)
     {
@@ -4100,6 +4758,7 @@ void copy_memory_to_texture(CommandBuffer* commands, GpuRange source, Texture* d
 void copy_texture_to_memory(CommandBuffer* commands, Texture* source, GpuRange destination, const TextureCopyDesc& copy) noexcept
 {
     assert(commands && commands->state && source);
+    flush_barriers(commands);
     const VkDeviceMemoryImageCopyKHR region = make_texture_copy_region(*source, copy, destination);
     if (commands->state->buffer_map)
     {
@@ -4129,7 +4788,13 @@ void copy_texture_to_memory(CommandBuffer* commands, Texture* source, GpuRange d
 void barrier(CommandBuffer* commands, Stage before, Access before_access, Stage after, Access after_access) noexcept
 {
     assert(commands);
-    record_barrier(commands->command_buffer, before, before_access, after, after_access);
+    // Separate barriers in one Vulkan call do not chain; merge scopes to preserve consecutive dependencies.
+    VkMemoryBarrier2& pending = commands->pending_barrier;
+    pending.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    pending.srcStageMask |= to_vk(before);
+    pending.srcAccessMask |= to_vk(before_access, commands->state->descriptor_heap);
+    pending.dstStageMask |= to_vk(after);
+    pending.dstAccessMask |= to_vk(after_access, commands->state->descriptor_heap);
 }
 
 } // namespace gpu

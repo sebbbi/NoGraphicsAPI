@@ -1,13 +1,14 @@
 # Building and integration
 
 See the README for [Windows](../README.md#windows-installation-and-quick-start),
+[Linux](../README.md#linux-installation-and-quick-start),
 [macOS](../README.md#macos-installation-and-quick-start), and [hardware requirements](../README.md#hardware-requirements).
 CMake selects native Metal 4 on Apple platforms and Vulkan elsewhere. Apple devices require OS 26+ and Apple GPU family 7 or newer.
 
 | Target | Toolchain |
 | --- | --- |
 | Windows x86-64 | MSVC or clang-cl. |
-| Linux x86-64 | GCC or Clang; headless library and tests. |
+| Linux x86-64 | GCC or Clang and Vulkan headers. Native Wayland or Xlib for the windowed examples and presentation test. |
 | macOS 26+ ARM64 | Xcode 26+ SDK and Metal compiler. |
 | iOS/iPadOS 26+ ARM64 | Xcode 26+ with the device SDK. |
 
@@ -29,7 +30,8 @@ For examples and tests, configure with `-DNOGRAPHICSAPI_BUILD_EXAMPLES=ON` and
 Debug Vulkan builds enable validation when installed. Metal validation is opt-in through Xcode or
 `MTL_DEBUG_LAYER=1`; see [Metal validation](metal-validation.md) for supported instrumentation and known driver issues.
 Apple example/test shader builds require stock Slang 2026.18.2+ and Xcode's Metal compiler. Vulkan shader builds require
-Slang 2026.14.1+ and SPIRV-Tools 2026.3+. Shader tools are not required for a library-only build.
+Python 3.9+, Slang 2026.14.1+, and SPIRV-Tools 2026.3+. Shader tools are not required for a library-only build.
+The public [shader build helper](slang.md#build-and-stage-artifacts) is available through both source and installed packages.
 
 For iOS, disable desktop examples and tests and select the device SDK:
 

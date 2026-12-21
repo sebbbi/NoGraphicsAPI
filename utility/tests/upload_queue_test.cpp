@@ -108,7 +108,7 @@ static bool initialize(Fixture& fixture)
     fixture.readback = create_gpu_heap(fixture.device, readback_bytes, MemoryType::readback);
     if (!fixture.readback.owner) return false;
 #if defined(NOGRAPHICSAPI_UPLOAD_QUEUE_SPV_PATH)
-    Span<byte> code = load_test_shader(NOGRAPHICSAPI_UPLOAD_QUEUE_SPV_PATH);
+    gpu::Span<byte> code = read_shader(NOGRAPHICSAPI_UPLOAD_QUEUE_SPV_PATH);
     if (!code.data) return false;
     fixture.compute = create_compute_pso(fixture.device, {.code = {code.data, code.size}, .entry_point = "computeMain",
         .threadgroup_size = {.x = upload_queue_thread_count, .y = 1, .z = 1}});
@@ -440,7 +440,7 @@ static void order_queue(Fixture& fixture, uint32 queue_index)
 #if defined(NOGRAPHICSAPI_UPLOAD_QUEUE_SPV_PATH)
 static void run_compute_callbacks(Fixture& fixture, uint32 queue_index = 0)
 {
-    fixture.ring = UploadQueue(fixture.device, 288, queue_index);
+    fixture.ring = UploadQueue(fixture.device, 1024, queue_index);
     order_queue(fixture, queue_index);
     uint32 initial[16]{};
     for (uint32 index = 0; index < 16; ++index) initial[index] = index * 23 + 7;
@@ -453,13 +453,14 @@ static void run_compute_callbacks(Fixture& fixture, uint32 queue_index = 0)
         {
             ++callbacks;
             check(staging.size == sizeof(initial) + 32 && !(reinterpret_cast<uintptr>(staging.cpu) & 15)
-                && !(reinterpret_cast<uintptr>(staging.gpu) & 15), "callback receives the requested aligned staging range");
-            for (uint32 index = 0; index < 16; ++index) reinterpret_cast<uint32*>(staging.cpu)[index] = iteration * 31 + index + 1;
+                && reinterpret_cast<uintptr>(staging.gpu) % get_device_caps(fixture.device).root_alignment == 0, "compute staging starts on a root boundary");
+            for (uint32 index = 0; index < 16; ++index) reinterpret_cast<uint32*>(staging.cpu + sizeof(UploadQueueRoot))[index] = iteration * 31 + index + 1;
             bind_pso(commands, fixture.compute);
-            *reinterpret_cast<UploadQueueRoot*>(staging.cpu + sizeof(initial)) = {
-                .source = reinterpret_cast<uint32*>(staging.gpu), .destination = reinterpret_cast<uint32*>(fixture.buffer.range.gpu), .count = 16,
+            *reinterpret_cast<UploadQueueRoot*>(staging.cpu) = {
+                .source = reinterpret_cast<uint32*>(staging.gpu + sizeof(UploadQueueRoot)),
+                .destination = reinterpret_cast<uint32*>(fixture.buffer.range.gpu), .count = 16,
             };
-            dispatch(commands, staging.gpu + sizeof(initial), {.x = 1, .y = 1, .z = 1});
+            dispatch(commands, staging.gpu, {.x = 1, .y = 1, .z = 1});
         });
         check(callbacks == iteration + 1, "compute callback executes synchronously exactly once");
         for (uint32 index = 0; index < 16; ++index) initial[index] += iteration * 31 + index + 1;
@@ -472,6 +473,7 @@ static void run_compute_callbacks(Fixture& fixture, uint32 queue_index = 0)
         "transfer-compute-compute-transfer ordering remains within one batch");
     read_results(fixture);
 
+    fixture.ring = UploadQueue(fixture.device, 288, queue_index);
     uint32 values[64]{};
     for (uint32 index = 0; index < 64; ++index) values[index] = index * 19 + 3;
     fixture.ring.upload_buffer({.gpu = fixture.buffer.range.gpu + 1024, .size = sizeof(values)}, {values, sizeof(values)});
@@ -544,12 +546,14 @@ static void run_multiple_queues(Fixture& fixture, uint32 queue_index = 1)
 
 static void run_max_pending_batches(Fixture& fixture, uint32 max_pending_batches)
 {
-    if (get_device_caps(fixture.device).queue_count < 2) return;
+    if (get_device_caps(fixture.device).queue_count < 2)
+    {
+        printf("Gated upload capacity check skipped: one compatible queue.\n");
+        return;
+    }
     fixture.ring = UploadQueue(fixture.device, 1024, 0, max_pending_batches);
     TimelineSemaphore* gate = create_timeline_semaphore(fixture.device);
     if (!gate) { check(false, "retirement gate initializes"); return; }
-    CommandPool* release_pool = create_command_pool(fixture.device);
-    if (!release_pool) { check(false, "retirement release pool initializes"); destroy_timeline_semaphore(gate); return; }
     CommandBuffer* blocked = begin_commands(fixture.pool);
     end_commands(blocked);
     submit(fixture.device, {.commands = {blocked}, .waits = {{.semaphore = gate, .value = 1}},
@@ -567,9 +571,7 @@ static void run_max_pending_batches(Fixture& fixture, uint32 max_pending_batches
     check(!fixture.ring.stats().capacity && moved.stats().pending_batches == max_pending_batches, "move construction preserves submitted batches");
     fixture.ring = static_cast<UploadQueue&&>(moved);
     check(!moved.stats().capacity && fixture.ring.stats().pending_batches == max_pending_batches, "move assignment preserves submitted batches");
-    CommandBuffer* release = begin_commands(release_pool);
-    end_commands(release);
-    submit(fixture.device, {.commands = {release}, .completion = {.semaphore = gate, .value = 1}}, 1);
+    submit(fixture.device, {.completion = {.semaphore = gate, .value = 1}}, 1);
     const uint32 final_value = 0x1973abcd;
     fixture.ring.upload_buffer({.gpu = fixture.buffer.range.gpu + 256, .size = sizeof(final_value)}, {&final_value, sizeof(final_value)});
     check(fixture.ring.stats().pending_batches < max_pending_batches && fixture.ring.stats().pending_operations == 1,
@@ -577,9 +579,7 @@ static void run_max_pending_batches(Fixture& fixture, uint32 max_pending_batches
     memcpy(fixture.expected + guard_bytes + 256, &final_value, sizeof(final_value));
     fixture.ring.wait();
     wait_timeline(fixture.completion);
-    wait_timeline({.semaphore = gate, .value = 1});
     reset_command_pool(fixture.pool);
-    destroy_command_pool(release_pool);
     destroy_timeline_semaphore(gate);
     read_results(fixture);
 }

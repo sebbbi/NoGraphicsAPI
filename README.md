@@ -1,7 +1,7 @@
 # NoGraphicsAPI
 
 NoGraphicsAPI is a C++20 graphics library for **Metal 4** devices and **Vulkan 1.4** devices with
-**`VK_EXT_descriptor_heap`** and **`VK_EXT_mesh_shader`**.
+**`VK_EXT_mesh_shader`** and **`VK_EXT_descriptor_heap`**, with an optional **`VK_EXT_descriptor_buffer`** fallback.
 It implements the ideas in Sebastian Aaltonen's [*No Graphics API*](https://www.sebastianaaltonen.com/blog/no-graphics-api)
 with GPU pointers, descriptor heaps, and shared Slang shaders.
 
@@ -9,7 +9,7 @@ The goal is to make GPU programming feel more like working with ordinary memory 
 GPU pointers for data, heap indices for textures, and one GPU pointer to the arguments of each draw or dispatch.
 
 Metal and Vulkan are supported native backends. CMake selects Metal on macOS/iOS and Vulkan on Windows/Linux.
-Both use the same C++ API and Slang sources. Windows and macOS include windowed examples; Linux currently supports headless use.
+Both use the same C++ API and Slang sources. Linux supports headless, Wayland and X11 devices.
 
 ## What changes from classic rendering?
 
@@ -63,7 +63,7 @@ struct RootArguments
 Allocate a root from application-owned mapped storage, fill it through the CPU address, then pass its GPU address:
 
 ```cpp
-const gpu::GpuCpuRange<RootArguments> root = bump_allocator.allocate<RootArguments>();
+const gpu::GpuCpuRange<RootArguments> root = bump_allocator.allocate_root<RootArguments>();
 *root.cpu = {
     .vertices = vertex_memory.gpu,
     .material = material_memory.gpu,
@@ -118,12 +118,13 @@ Intel Macs, Simulator, tvOS and visionOS are not supported targets.
 ### Vulkan 1.4
 
 The Vulkan backend targets little-endian x86-64; utility math requires AVX2 and FMA.
-Vulkan 1.4 alone is insufficient. Required extensions include:
+Vulkan 1.4 and [`VK_EXT_mesh_shader`][mesh-shader] are required. Descriptor storage uses one of two paths:
 
-- [`VK_EXT_descriptor_heap`][descriptor-heap] — application-owned descriptor heaps.
-- [`VK_EXT_mesh_shader`][mesh-shader] — task and mesh shaders.
-- [`VK_KHR_shader_untyped_pointers`](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_shader_untyped_pointers.html) — descriptor-heap shader support.
+- **Native heaps (default):** [`VK_EXT_descriptor_heap`][descriptor-heap] with `VK_KHR_shader_untyped_pointers`.
+- **Legacy fallback (opt-in):** `VK_EXT_descriptor_buffer`, allowing GPUs/drivers without native descriptor heaps.
+  [Enable the fallback](docs/slang.md#build-and-stage-artifacts) in both device creation and shader compilation.
 
+The default compiles each shader once and rejects GPUs/drivers without native descriptor heaps at startup.
 [`VK_KHR_device_address_commands`][address-commands] is optional: without it, command addresses resolve to backing buffers and offsets.
 [`VK_KHR_unified_image_layouts`][unified-layouts] is optional and makes the backend's common image layout efficient.
 See the [Vulkan implementation](docs/vulkan-support.md) for the complete feature contract.
@@ -131,40 +132,64 @@ See the [Vulkan implementation](docs/vulkan-support.md) for the complete feature
 Missing required extensions are the main reason for unsupported GPUs below; the remaining
 [requirements](docs/vulkan-support.md#vulkan-feature-surface) are more widely supported on recent GPUs.
 
-The table preserves the driver reports checked on **5 September 2026**. These are compatibility
-snapshots, not a live driver list. The checked Windows packages were
-[AMD Adrenalin 26.9.1](https://www.amd.com/en/resources/support-articles/release-notes/RN-RAD-WIN-26-9-1.html)
-and [NVIDIA 616.64 WHQL](https://us.download.nvidia.com/Windows/616.64/616.64-win11-win10-release-notes.pdf).
+The table combines driver capability reports with confirmed PETAFAB testing, updated **21 December 2026**.
+Driver versions identify checked configurations or minimum requirements (`+`); linked capability reports may predate the tested drivers.
 
-| Architecture | Driver snapshot | Products | CPU-visible heap | Required extensions |
+| Architecture | OS / driver | Products | CPU-visible heap | Supported descriptor path |
 | --- | --- | --- | --- | --- |
-| AMD RDNA 2 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 6000][rdna2-rebar] | ReBAR | 🔴 Unsupported |
-| AMD RDNA 2 (iGPU) | Windows / Adrenalin 26.9.1 | [600M](https://vulkan.gpuinfo.org/displayreport.php?id=47714) | UMA | 🔴 Unsupported |
-| AMD RDNA 2 (iGPU) | Linux / Mesa RADV 26.2+ | [Steam Deck](https://vulkan.gpuinfo.org/displayreport.php?id=51189) | UMA | Supported |
-| AMD RDNA 3 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 7000](https://vulkan.gpuinfo.org/displayreport.php?id=51443) | ReBAR | Supported |
-| AMD RDNA 3 (iGPU) | Windows / Adrenalin 26.9.1 | [700M](https://vulkan.gpuinfo.org/displayreport.php?id=49646) | UMA | Supported |
-| AMD RDNA 4 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 9000](https://vulkan.gpuinfo.org/displayreport.php?id=51293) | ReBAR | Supported |
-| NVIDIA Turing | Windows / NVIDIA 616.64 | [GTX 16 series][gtx16] | [256MB][turing-rebar] | Supported |
-| NVIDIA Turing | Windows / NVIDIA 616.64 | [RTX 20 series][turing] | [256MB][turing-rebar] | Supported |
-| NVIDIA Ampere | Windows / NVIDIA 616.64 | [RTX 30 series](https://vulkan.gpuinfo.org/displayreport.php?id=51549) | ReBAR | Supported |
-| NVIDIA Ada Lovelace | Windows / NVIDIA 616.64 | [RTX 40 series](https://vulkan.gpuinfo.org/displayreport.php?id=51469) | ReBAR | Supported |
-| NVIDIA Blackwell | Windows / NVIDIA 616.64 | [RTX 50 series](https://vulkan.gpuinfo.org/displayreport.php?id=51573) | ReBAR | Supported |
+| AMD RDNA 2 (dGPU) | Windows / Adrenalin 26.12.1+ | [RX 6000][rdna2-rebar] | ReBAR | Descriptor-buffer fallback |
+| AMD RDNA 2 (iGPU) | Windows / Adrenalin 26.12.1+ | [600M](https://vulkan.gpuinfo.org/displayreport.php?id=47714) | UMA | Descriptor-buffer fallback |
+| AMD RDNA 2 (iGPU) | Linux / Mesa RADV 26.2+ | [Steam Deck](https://vulkan.gpuinfo.org/displayreport.php?id=51189) | UMA | Native heap |
+| AMD RDNA 3 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 7000](https://vulkan.gpuinfo.org/displayreport.php?id=51443) | ReBAR | Native heap |
+| AMD RDNA 3 (iGPU) | Windows / Adrenalin 26.9.1 | [700M](https://vulkan.gpuinfo.org/displayreport.php?id=49646) | UMA | Native heap |
+| AMD RDNA 4 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 9000](https://vulkan.gpuinfo.org/displayreport.php?id=51293) | ReBAR | Native heap |
+| NVIDIA Turing | Windows / NVIDIA 616.64 | [GTX 16 series][gtx16] | [256MB][turing-rebar] | Native heap |
+| NVIDIA Turing | Windows / NVIDIA 616.64 | [RTX 20 series][turing] | [256MB][turing-rebar] | Native heap |
+| NVIDIA Ampere | Windows / NVIDIA 616.64 | [RTX 30 series](https://vulkan.gpuinfo.org/displayreport.php?id=51549) | ReBAR | Native heap |
+| NVIDIA Ada Lovelace | Windows / NVIDIA 616.64 | [RTX 40 series](https://vulkan.gpuinfo.org/displayreport.php?id=51469) | ReBAR | Native heap |
+| NVIDIA Blackwell | Windows / NVIDIA 616.64 | [RTX 50 series](https://vulkan.gpuinfo.org/displayreport.php?id=51573) | ReBAR | Native heap |
+| Intel Arc (iGPU) | Windows / Intel | Xe3 | UMA | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Windows / Intel | Xe1, Xe2\* | UMA / ReBAR | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Linux / Mesa ANV 26.2+ | Xe1, Xe2, Xe3 | UMA / ReBAR | Native heap |
 
-🔴 marks missing required extensions. Mapped heaps require coherent CPU-visible GPU memory.
+\* Intel Xe1 and Xe2 Windows drivers have known issues with Vulkan buffer device address (BDA) loads. Intel is working on a driver fix.
+Workaround: load individual fields directly instead of loading large structs. Linux drivers do not have this bug.
+
+Fallback rows require the descriptor-buffer opt-in in both device creation and shader compilation.
+Both paths still require the other features in the Vulkan implementation notes. Mapped heaps require coherent CPU-visible GPU memory.
 Enable PCIe ReBAR where available on discrete GPUs; integrated GPUs use UMA, with heap sizes depending on system configuration.
 
 GPUs without PCIe ReBAR support provide up to 256 MB of CPU-visible data heap memory. NoGraphicsAPI can be used on these GPUs,
 but applications must minimize CPU-visible data. GPU-only heaps have no ReBAR-related size limit; use copy commands to copy data
 into GPU-only heaps. Texture heaps are unaffected by PCIe ReBAR.
 
-The checked Windows RDNA 2 reports lack descriptor-heap support.
+[AMD Adrenalin 26.12.1](https://www.amd.com/en/resources/support-articles/release-notes/rn-rad-win-26-12-1.html)
+is the **minimum supported Windows driver for RDNA 2 iGPUs and dGPUs**. Its PETAFAB crash fix resolves the RDNA 2 driver issue affecting NoGraphicsAPI.
+These GPUs require the descriptor-buffer fallback.
+Intel Arc B390 is tested on Windows. Intel Windows drivers require the descriptor-buffer fallback.
+
 [Pascal / GTX 10](https://vulkan.gpuinfo.org/displayreport.php?id=51084) lacks the required extensions.
-Intel Windows support was not verified; the checked
-[Arc report](https://vulkan.gpuinfo.org/displayreport.php?id=51355) also lacks required extensions.
 Mesa RADV and ANV [26.2+](https://docs.mesa3d.org/relnotes/26.2.0.html) expose the required extensions
 on the reported Linux/SteamOS targets.
 
 See [known driver issues](docs/known-driver-issues.md) for observed problems and workarounds.
+
+## Linux installation and quick start
+
+Use GCC or Clang on x86-64, CMake 3.24+, the Vulkan loader and Vulkan headers 1.4.357+.
+For windowed examples install Xlib development files, or Wayland client development files, `wayland-scanner` and `wayland-protocols`.
+The example and test shaders need Python 3.9+, Slang 2026.14.1+ and SPIRV-Tools 2026.3+.
+
+```sh
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DNOGRAPHICSAPI_BUILD_EXAMPLES=ON -DNOGRAPHICSAPI_BUILD_TESTS=ON
+cmake --build build-linux --parallel
+ctest --test-dir build-linux -R '^test_presentation$' --output-on-failure
+build-linux/examples/triangle/example_triangle
+```
+
+CMake builds each available window backend. With both installed, examples and the presentation test try Wayland first.
+Unset `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` to select X11. The library accepts [native window handles](docs/vulkan-support.md)
+and builds without either window system's development files.
 
 ## macOS installation and quick start
 
@@ -191,7 +216,8 @@ See [building and integration](docs/building.md) for iOS builds and
    SPIRV-Tools 2026.3+; make the SDK's `Bin` directory, containing `spirv-val.exe`, available on `PATH`.
 4. Use Slang 2026.14.1+ from the Vulkan SDK, or download a [standalone Windows x64 release](https://github.com/shader-slang/slang/releases),
    extract it, and add its `bin` directory to `PATH`.
-5. Install a GPU driver meeting the hardware requirements above. The Vulkan SDK does not replace
+5. Install Python 3.9+ for the offline shader package builder and make it available on `PATH`.
+6. Install a GPU driver meeting the hardware requirements above. The Vulkan SDK does not replace
    the GPU driver.
 
 Clone the repository or download its source archive, then open PowerShell in the repository directory.
@@ -220,7 +246,9 @@ To install the Release libraries and headers locally:
 cmake --install build-msvc --config Release --prefix ./install
 ```
 
-The install includes the independent NoGraphicsAPI and NoGraphicsAPIUtility CMake packages.
+The install includes the independent NoGraphicsAPI and NoGraphicsAPIUtility CMake packages, plus the public
+[`NoGraphicsAPI_compile_slang` shader builder](docs/slang.md#build-and-stage-artifacts). One build rule produces one
+shader artifact; Vulkan variants and device selection are handled by NoGraphicsAPI.
 See [building and integration](docs/building.md) for using them in your own project or building
 the library without examples and tests.
 

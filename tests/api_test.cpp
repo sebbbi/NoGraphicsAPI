@@ -341,7 +341,8 @@ static_assert(default_caps.queue_count == 0 && default_caps.general_queue_count 
 static_assert(default_caps.device_name == nullptr && default_caps.max_push_data_size == 0 &&
               default_caps.texture_heap_alignment == 0 &&
               !default_caps.texture_compression_bc &&
-              !default_caps.texture_compression_astc && !default_caps.storage_input_output16 && !default_caps.indirect_mesh_draw);
+              !default_caps.texture_compression_astc && !default_caps.storage_input_output16 && !default_caps.indirect_mesh_draw &&
+              !default_caps.storage_push_constant16 && !default_caps.storage_root16);
 constexpr gpu::DeviceInit default_device_init{};
 static_assert(default_device_init.device == nullptr &&
               default_device_init.error == gpu::Error::none);
@@ -369,6 +370,8 @@ static_assert(default_texture.type == gpu::TextureType::two_d && default_texture
               default_texture.usage == gpu::TextureUsage::sampled);
 constexpr gpu::TextureDesc mutable_texture{.mutable_format = true};
 static_assert(mutable_texture.mutable_format);
+static_assert(!gpu::TextureDesc{}.srgb_views);
+static_assert(gpu::TextureDesc{.srgb_views = true}.srgb_views);
 constexpr gpu::TextureDesc sized_texture{
     .extent = {.x = 64, .y = 32, .z = 1},
     .usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination,

@@ -17,7 +17,7 @@ constexpr uint32 sampler_count = 4000;
 
 static bool test_shader_abi(gpu::Device* device)
 {
-    gpu::Span<byte> code = load_test_shader(NOGRAPHICSAPI_SHADER_ABI_PATH);
+    gpu::Span<byte> code = read_shader(NOGRAPHICSAPI_SHADER_ABI_PATH);
     if (!code.data) return false;
     gpu::PSO* pso = gpu::create_compute_pso(device, {.code = {code.data, code.size}, .entry_point = "computeMain",
         .threadgroup_size = {.x = shader_abi_thread_count, .y = 1, .z = 1}});
@@ -32,7 +32,7 @@ static bool test_shader_abi(gpu::Device* device)
     gpu::TextureDescriptorHeap* source_views = gpu::create_texture_descriptor_heap(device, shader_abi_thread_count);
     gpu::SamplerDescriptorHeap* source_samplers = gpu::create_sampler_descriptor_heap(device, shader_abi_thread_count);
     gpu::SamplerDescriptorHeap* samplers = gpu::create_sampler_descriptor_heap(device, sampler_count);
-    const gpu::GpuHeap upload = gpu::create_gpu_heap(device, 256);
+    const gpu::GpuHeap upload = gpu::create_gpu_heap(device, 256 + sizeof(ShaderAbiRoot));
     const gpu::GpuHeap output = gpu::create_gpu_heap(device, 1024, gpu::MemoryType::gpu_only);
     const gpu::GpuHeap readback = gpu::create_gpu_heap(device, 1024, gpu::MemoryType::readback);
     gpu::CommandPool* pool = gpu::create_command_pool(device);
@@ -62,6 +62,8 @@ static bool test_shader_abi(gpu::Device* device)
         gpu::write_texture_descriptor(source_views, i, textures[0], gpu::TextureDescriptorType::sampled);
         gpu::write_sampler_descriptor(source_samplers, i, {});
     }
+    gpu::destroy_texture_descriptor_heap(source_views);
+    gpu::destroy_sampler_descriptor_heap(source_samplers);
     gpu::TimelineSemaphore* timeline = gpu::create_timeline_semaphore(device);
     if (!timeline) return false;
     ShaderAbiRoot root{
@@ -79,8 +81,8 @@ static bool test_shader_abi(gpu::Device* device)
     gpu::set_texture_descriptor_heap(commands, views);
     gpu::set_sampler_descriptor_heap(commands, samplers);
     gpu::bind_pso(commands, pso);
-    memcpy(upload.range.cpu + 32, &root, sizeof(root));
-    gpu::dispatch(commands, upload.range.gpu + 32, {.x = 1, .y = 1, .z = 1});
+    memcpy(upload.range.cpu + 256, &root, sizeof(root));
+    gpu::dispatch(commands, upload.range.gpu + 256, {.x = 1, .y = 1, .z = 1});
     gpu::barrier(commands, gpu::Stage::compute, gpu::Access::shader_write, gpu::Stage::transfer, gpu::Access::transfer_read);
     gpu::copy_memory(commands, gpu::gpu_range(output), gpu::gpu_range(readback));
     gpu::end_commands(commands);
@@ -106,8 +108,6 @@ static bool test_shader_abi(gpu::Device* device)
     gpu::destroy_gpu_heap(readback);
     gpu::destroy_gpu_heap(output);
     gpu::destroy_gpu_heap(upload);
-    gpu::destroy_sampler_descriptor_heap(source_samplers);
-    gpu::destroy_texture_descriptor_heap(source_views);
     gpu::destroy_sampler_descriptor_heap(samplers);
     gpu::destroy_texture_descriptor_heap(views);
     for (gpu::Texture* texture : textures) gpu::destroy_texture(texture);
@@ -118,7 +118,7 @@ static bool test_shader_abi(gpu::Device* device)
 
 int main()
 {
-    const gpu::DeviceInit initialized = gpu::create_device();
+    const gpu::DeviceInit initialized = gpu::create_device({.allow_descriptor_buffer_fallback = true});
     if (initialized.error == gpu::Error::unsupported) return 77;
     if (initialized.error != gpu::Error::none) return 1;
     const bool valid = test_shader_abi(initialized.device);

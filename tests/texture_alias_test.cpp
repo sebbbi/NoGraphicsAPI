@@ -57,7 +57,7 @@ bool check_alias(const GpuHeap& readback, uint32 pass) noexcept
 
 int main()
 {
-    const DeviceInit initialized = create_device({.timestamp_query_count = 0});
+    const DeviceInit initialized = create_device({.timestamp_query_count = 0, .allow_descriptor_buffer_fallback = true});
     if (initialized.error == Error::unsupported) return 77;
     if (initialized.error != Error::none) return 1;
     Device* device = initialized.device;

@@ -65,7 +65,7 @@ target_include_directories(NoGraphicsAPI PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 if(APPLE)
-    target_link_libraries(NoGraphicsAPI PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+    target_link_libraries(NoGraphicsAPI PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore" "-framework CoreGraphics")
     target_compile_options(NoGraphicsAPI PRIVATE -fno-objc-arc)
 else()
     target_link_libraries(NoGraphicsAPI PUBLIC Vulkan::Headers PRIVATE Vulkan::Vulkan)
@@ -90,6 +90,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 add_subdirectory(utility)
+include(cmake/NoGraphicsAPIShaders.cmake)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOGRAPHICSAPI_BUILD_EXAMPLES OR NOGRAPHICSAPI_BUILD_TESTS))
+    include(cmake/NoGraphicsAPILinuxWindow.cmake)
+endif()
 
 if(NOGRAPHICSAPI_BUILD_EXAMPLES)
     add_subdirectory(examples)
@@ -131,6 +136,8 @@ install(EXPORT NoGraphicsAPITargets
 install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/NoGraphicsAPIConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/NoGraphicsAPIConfigVersion.cmake
+        cmake/NoGraphicsAPIShaders.cmake
+        tools/compile_shader.py
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/NoGraphicsAPI
 )
 install(FILES
