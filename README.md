@@ -118,14 +118,14 @@ Intel Macs, Simulator, tvOS and visionOS are not supported targets.
 ### Vulkan 1.4
 
 The Vulkan backend targets little-endian x86-64; utility math requires AVX2 and FMA.
-Vulkan 1.4 alone is insufficient. Required extensions include:
+Vulkan 1.4 and [`VK_EXT_mesh_shader`][mesh-shader] are required. Descriptor storage uses one of two paths:
 
-- [`VK_EXT_descriptor_heap`][descriptor-heap] with `VK_KHR_shader_untyped_pointers` — application-owned descriptor storage.
-- [`VK_EXT_mesh_shader`][mesh-shader] — task and mesh shaders.
+- **Native heaps (default):** [`VK_EXT_descriptor_heap`][descriptor-heap] with `VK_KHR_shader_untyped_pointers`.
+- **Legacy fallback (opt-in):** `VK_EXT_descriptor_buffer`, allowing GPUs/drivers without native descriptor heaps.
+  [Enable the fallback](docs/slang.md#build-and-stage-artifacts) in both device creation and shader compilation.
 
-[`VK_KHR_device_address_commands`][address-commands] is optional: without it, command addresses resolve to backing buffers and offsets.
-Applications can explicitly [enable descriptor-buffer fallback](docs/slang.md#build-and-stage-artifacts) in device creation and shader compilation.
 The default compiles each shader once and rejects GPUs/drivers without native descriptor heaps at startup.
+[`VK_KHR_device_address_commands`][address-commands] is optional: without it, command addresses resolve to backing buffers and offsets.
 [`VK_KHR_unified_image_layouts`][unified-layouts] is optional and makes the backend's common image layout efficient.
 See the [Vulkan implementation](docs/vulkan-support.md) for the complete feature contract.
 
@@ -143,14 +143,14 @@ Driver versions identify checked configurations or minimum requirements (`+`); l
 | AMD RDNA 3 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 7000](https://vulkan.gpuinfo.org/displayreport.php?id=51443) | ReBAR | Native heap |
 | AMD RDNA 3 (iGPU) | Windows / Adrenalin 26.9.1 | [700M](https://vulkan.gpuinfo.org/displayreport.php?id=49646) | UMA | Native heap |
 | AMD RDNA 4 (dGPU) | Windows / Adrenalin 26.9.1 | [RX 9000](https://vulkan.gpuinfo.org/displayreport.php?id=51293) | ReBAR | Native heap |
-| Intel Arc (iGPU) | Windows / Intel | B390 (tested) | UMA | Descriptor-buffer fallback |
-| Intel Arc (iGPU/dGPU) | Windows / Intel | Older Arc GPUs (driver caveats below) | UMA / ReBAR | Descriptor-buffer fallback |
-| Intel Arc (iGPU/dGPU) | Linux / Mesa ANV 26.2+ | Arc GPUs, including older models (confirmed) | UMA / ReBAR | Native heap |
 | NVIDIA Turing | Windows / NVIDIA 616.64 | [GTX 16 series][gtx16] | [256MB][turing-rebar] | Native heap |
 | NVIDIA Turing | Windows / NVIDIA 616.64 | [RTX 20 series][turing] | [256MB][turing-rebar] | Native heap |
 | NVIDIA Ampere | Windows / NVIDIA 616.64 | [RTX 30 series](https://vulkan.gpuinfo.org/displayreport.php?id=51549) | ReBAR | Native heap |
 | NVIDIA Ada Lovelace | Windows / NVIDIA 616.64 | [RTX 40 series](https://vulkan.gpuinfo.org/displayreport.php?id=51469) | ReBAR | Native heap |
 | NVIDIA Blackwell | Windows / NVIDIA 616.64 | [RTX 50 series](https://vulkan.gpuinfo.org/displayreport.php?id=51573) | ReBAR | Native heap |
+| Intel Arc (iGPU) | Windows / Intel | B390 (tested) | UMA | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Windows / Intel | Older Arc GPUs (driver caveats below) | UMA / ReBAR | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Linux / Mesa ANV 26.2+ | Arc GPUs, including older models (confirmed) | UMA / ReBAR | Native heap |
 
 Fallback rows require the descriptor-buffer opt-in in both device creation and shader compilation.
 Both paths still require the other features in the Vulkan implementation notes. Mapped heaps require coherent CPU-visible GPU memory.

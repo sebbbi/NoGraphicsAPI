@@ -24,7 +24,7 @@ conventional feature checked by device creation.
 | Requirement | Contribution to the model |
 |---|---|
 | Vulkan 1.4 and `maintenance5` | Modern pipeline creation, including inline shader code without temporary shader modules. |
-| [`VK_EXT_descriptor_heap`][descriptor-heap] with [`VK_KHR_shader_untyped_pointers`][untyped-pointers] | Required by default. Optional `VK_EXT_descriptor_buffer` fallback uses private layouts and an eight-byte root push constant. |
+| Descriptor storage (one of two paths) | **Default:** [`VK_EXT_descriptor_heap`][descriptor-heap] with [`VK_KHR_shader_untyped_pointers`][untyped-pointers]. **Alternative:** `VK_EXT_descriptor_buffer` with the [legacy fallback enabled](#descriptor-buffer-opt-in-and-startup-errors) in device creation and shader compilation. |
 | [`VK_KHR_device_address_commands`][address-commands] (optional) | Index, indirect, and copy commands consume GPU addresses directly. Otherwise addresses resolve to buffers and offsets. |
 | [`VK_KHR_unified_image_layouts`][unified-layouts] (optional) | Optimizes ordinary `GENERAL` image use; the public model is unchanged without it. |
 | [`VK_EXT_mesh_shader`][mesh-shader] | Required task and mesh shader support for direct and indirect workgroup draws. |
