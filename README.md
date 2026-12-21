@@ -148,9 +148,9 @@ Driver versions identify checked configurations or minimum requirements (`+`); l
 | NVIDIA Ampere | Windows / NVIDIA 616.64 | [RTX 30 series](https://vulkan.gpuinfo.org/displayreport.php?id=51549) | ReBAR | Native heap |
 | NVIDIA Ada Lovelace | Windows / NVIDIA 616.64 | [RTX 40 series](https://vulkan.gpuinfo.org/displayreport.php?id=51469) | ReBAR | Native heap |
 | NVIDIA Blackwell | Windows / NVIDIA 616.64 | [RTX 50 series](https://vulkan.gpuinfo.org/displayreport.php?id=51573) | ReBAR | Native heap |
-| Intel Arc (iGPU) | Windows / Intel | B390 (tested) | UMA | Descriptor-buffer fallback |
-| Intel Arc (iGPU/dGPU) | Windows / Intel | Older Arc GPUs (driver caveats below) | UMA / ReBAR | Descriptor-buffer fallback |
-| Intel Arc (iGPU/dGPU) | Linux / Mesa ANV 26.2+ | Arc GPUs, including older models (confirmed) | UMA / ReBAR | Native heap |
+| Intel Arc (iGPU) | Windows / Intel | Xe3 | UMA | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Windows / Intel | Xe1, Xe2 | UMA / ReBAR | Descriptor-buffer fallback |
+| Intel Arc (iGPU/dGPU) | Linux / Mesa ANV 26.2+ | Xe1, Xe2, Xe3 | UMA / ReBAR | Native heap |
 
 Fallback rows require the descriptor-buffer opt-in in both device creation and shader compilation.
 Both paths still require the other features in the Vulkan implementation notes. Mapped heaps require coherent CPU-visible GPU memory.
