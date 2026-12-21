@@ -226,6 +226,19 @@ bool pump_x11()
     return true;
 }
 #endif
+
+void* open_console_window() noexcept {
+	native.direct_display = true;
+	return &native;
+}
+
+bool pump_console_window() {
+	return true;
+}
+
+void close_console_window() {
+}
+
 }
 
 double example_time_seconds() noexcept
@@ -273,8 +286,7 @@ void* open_example_window(const char* title, uint32 width, uint32 height) noexce
         }
     }
 #endif
-    fprintf(stderr, "Cannot connect to a Wayland or X11 display.\n");
-    return nullptr;
+    return open_console_window();
 }
 
 bool pump_example_window(void*) noexcept
@@ -283,10 +295,9 @@ bool pump_example_window(void*) noexcept
     if (wl.display) return pump_wayland();
 #endif
 #ifdef NOGRAPHICSAPI_X11
-    return pump_x11();
-#else
-    return false;
+    else if (native.x11_window) return pump_x11();
 #endif
+    return pump_console_window();
 }
 
 void close_example_window(void*& handle) noexcept
@@ -296,13 +307,14 @@ void close_example_window(void*& handle) noexcept
     if (wl.display) close_wayland();
 #endif
 #ifdef NOGRAPHICSAPI_X11
-    if (!native.wayland_surface)
+    if (!native.wayland_surface && native.display)
     {
         Display* display = static_cast<Display*>(native.display);
         if (native.x11_window) XDestroyWindow(display, native.x11_window);
         XCloseDisplay(display);
     }
 #endif
+    close_console_window();
     native = {};
     handle = nullptr;
 }

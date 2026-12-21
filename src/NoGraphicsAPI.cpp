@@ -29,6 +29,7 @@ typedef unsigned long VisualID;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
 // Keep assert expressions type-checked in release without evaluating them.
 #if defined(NDEBUG)
@@ -1627,6 +1628,12 @@ struct Candidate
     const char* missing_extensions[5]{};
     uint32 missing_extension_count = 0;
     char rejection_reason[1536]{};
+#if defined(__linux__)
+    VkDisplayModePropertiesKHR mode;
+    uint32_t plane_index;
+    uint32_t plane_stack_index;
+    VkDisplayPlaneAlphaFlagBitsKHR alpha_mode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
+#endif
 };
 
 void append_capability_diagnostic(Span<char> message, const char* subject, Span<const char* const> missing_extensions,
@@ -1860,6 +1867,65 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
         return Error::unsupported;
     }
 
+#if defined(__linux__)
+    const LinuxWindow* window = static_cast<const LinuxWindow*>(desc.window);
+    if (window->direct_display) {
+        uint32_t n = 0;
+        vkGetPhysicalDeviceDisplayPropertiesKHR(physical_device, &n, nullptr);
+        if (n == 0) return Error::unsupported;
+        std::vector<VkDisplayPropertiesKHR> props(n);
+        vkGetPhysicalDeviceDisplayPropertiesKHR(physical_device, &n, props.data());
+        if (n == 0) return Error::unsupported;
+        auto display = props[0].display;
+        printf("Display: %s\n", props[0].displayName ? props[0].displayName : "(unnamed)");
+
+	// --- Pick a mode (first one) ---
+        uint32_t modeCount = 0;
+        vkGetDisplayModePropertiesKHR(physical_device, display, &modeCount, nullptr);
+        if (modeCount == 0) return Error::unsupported;
+        std::vector<VkDisplayModePropertiesKHR> modes(modeCount);
+        vkGetDisplayModePropertiesKHR(physical_device, display, &modeCount, modes.data());
+        VkDisplayModePropertiesKHR mode = modes[0];
+        VkExtent2D extent = mode.parameters.visibleRegion;
+        printf("Mode: %ux%u @ %.2f Hz\n", extent.width, extent.height, mode.parameters.refreshRate / 1000.0);
+
+        // --- Pick a plane usable with this display ---
+        uint32_t planeCount = 0;
+        vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physical_device, &planeCount, nullptr);
+        std::vector<VkDisplayPlanePropertiesKHR> planes(planeCount);
+        vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physical_device, &planeCount, planes.data());
+
+        uint32_t planeIndex = UINT32_MAX;
+        for (uint32_t i = 0; i < planeCount && planeIndex == UINT32_MAX; ++i) {
+            if (planes[i].currentDisplay != VK_NULL_HANDLE && planes[i].currentDisplay != display)
+                continue;
+            uint32_t n = 0;
+            vkGetDisplayPlaneSupportedDisplaysKHR(physical_device, i, &n, nullptr);
+            std::vector<VkDisplayKHR> supported(n);
+            vkGetDisplayPlaneSupportedDisplaysKHR(physical_device, i, &n, supported.data());
+            for (uint32_t j = 0; j < n; ++j)
+                if (supported[j] == display) { planeIndex = i; break; }
+        }
+        if (planeIndex == UINT32_MAX) return Error::unsupported;
+
+        VkDisplayPlaneCapabilitiesKHR planeCaps;
+        if (vkGetDisplayPlaneCapabilitiesKHR(physical_device, mode.displayMode, planeIndex, &planeCaps)) {
+		return Error::unsupported;
+	}
+        VkDisplayPlaneAlphaFlagBitsKHR alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
+        for (VkDisplayPlaneAlphaFlagBitsKHR a :
+             {VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR, VK_DISPLAY_PLANE_ALPHA_GLOBAL_BIT_KHR,
+              VK_DISPLAY_PLANE_ALPHA_PER_PIXEL_BIT_KHR,
+              VK_DISPLAY_PLANE_ALPHA_PER_PIXEL_PREMULTIPLIED_BIT_KHR})
+            if (planeCaps.supportedAlpha & a) { alphaMode = a; break; }
+
+	result.mode = mode;
+	result.plane_index = planeIndex;
+	result.plane_stack_index = planes[planeIndex].currentStackIndex;
+	result.alpha_mode = alphaMode;
+    }
+#endif
+
     output = result;
     return Error::none;
 }
@@ -1977,8 +2043,10 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     const char* surface_extension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
 #elif defined(__linux__)
     const LinuxWindow* window = static_cast<const LinuxWindow*>(desc.window);
-    assert(!window || (window->display && bool(window->x11_window) != bool(window->wayland_surface)));
-    const char* surface_extension = window && window->wayland_surface ? VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME : VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+    assert(!window || (window->display && bool(window->x11_window) != bool(window->wayland_surface)) || window->direct_display);
+    const char* surface_extension = window && window->wayland_surface ? VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME
+	    : window->x11_window ? VK_KHR_XLIB_SURFACE_EXTENSION_NAME
+	    : VK_KHR_DISPLAY_EXTENSION_NAME;
 #else
     const char* surface_extension = nullptr;
     if (presentation)
@@ -2138,7 +2206,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             if (!create) return fail_device_creation(state, Error::driver_error);
             error = error_from_vk(create(state->instance, &info, nullptr, &state->surface), "vkCreateWaylandSurfaceKHR");
         }
-        else
+        else if (window->x11_window)
         {
             const VkXlibSurfaceCreateInfoKHR info{
                 .sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
@@ -2191,6 +2259,24 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     }
     if (!has_selected)
         return fail_device_creation(state, Error::unsupported, candidate_diagnostics);
+
+#if defined(__linux__)
+    if (presentation && window->direct_display) {
+        // --- The surface ---
+        VkDisplaySurfaceCreateInfoKHR dsci{VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR};
+        dsci.displayMode = selected.mode.displayMode;
+        dsci.planeIndex = selected.plane_index;
+        dsci.planeStackIndex = selected.plane_stack_index;
+        dsci.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        dsci.globalAlpha = 1.0f;
+        dsci.alphaMode = selected.alpha_mode;
+        dsci.imageExtent = selected.mode.parameters.visibleRegion;
+        auto error = error_from_vk(vkCreateDisplayPlaneSurfaceKHR(state->instance, &dsci, nullptr, &state->surface), "vkCreateDisplayPlaneSurfaceKHR");
+	if (error != Error::none) {
+		return fail_device_creation(state, error, candidate_diagnostics);
+	}
+    }
+#endif
 
     state->physical_device = selected.physical_device;
     state->physical_properties = selected.properties;
