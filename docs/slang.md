@@ -78,9 +78,9 @@ The optional third argument declares the root address alignment in bytes; it def
 GPU_ROOT(ExampleRoot, root, 16);
 ```
 
-Declare a power of two supported by the actual address. The shared ABI guarantees at least 16 bytes.
-Metal uses an inline property returning the constant-buffer binding and applies `__builtin_assume` to its pointer.
-It does not materialize a per-invocation value copy of the root. Vulkan's uniform-buffer binding is unchanged.
+Use a power of two at least four, satisfying the API's 16-byte address requirement and the type's alignment.
+Metal ignores it: a `__builtin_assume` on the constant root pointer made Apple's compiler run the fragment
+shader once per sample in multisampled pipelines. Vulkan's uniform-buffer binding is unchanged.
 Neither backend allocates or copies root storage; all stages consume the application's GPU address directly.
 
 On macOS, `tools/check_root_layouts.py` scans `GPU_ROOT` declarations and checks every field, nested field,
